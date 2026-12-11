@@ -1,0 +1,16 @@
+{
+  "place": "none",
+  "title": "Pull request",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Pull request: review beside this pane",
+      "command": "pane.split",
+      "args": {
+        "direction": "right",
+        "mod": "pr"
+      },
+      "words": "pr github review diff comments approve"
+    }
+  ]
+}

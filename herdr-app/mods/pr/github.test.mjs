@@ -1,0 +1,140 @@
+// Run: node ~/.config/herdr-app/mods/pr/github.test.mjs
+import assert from "node:assert/strict";
+import { createGithub, normalize, parseUrl, failure } from "./github.js";
+
+// A gh that answers from a list and keeps what it was asked.
+function fake(answers) {
+  const calls = [];
+  const run = async (args, options) => {
+    calls.push({ args, options });
+    const answer = answers.shift();
+    if (answer instanceof Error) throw answer;
+    return { code: 0, stdout: "", stderr: "", ...answer };
+  };
+  return { github: createGithub(run), calls };
+}
+const field = (call, key) => call.args[call.args.findIndex((arg) => arg.startsWith(key + "=") )]?.slice(key.length + 1);
+const data = (value) => ({ stdout: JSON.stringify({ data: value }) });
+const where = { host: "github.com", owner: "o", name: "r", number: 7 };
+const page = (nodes) => ({ pageInfo: { hasNextPage: false }, nodes });
+const raw = (extra = {}) => ({
+  viewer: { login: "me" },
+  repository: { pullRequest: {
+    id: "PR_1", number: 7, title: "T", body: null, url: "https://github.com/o/r/pull/7", state: "OPEN", isDraft: true, author: null, headRefName: "f", baseRefName: "main", headRefOid: "abc",
+    reviewDecision: null, additions: 1, deletions: 2, changedFiles: 1, viewerDidAuthor: true, commits: { nodes: [] }, pending: { nodes: [] },
+    comments: page([{ id: "C1", author: { login: "bob" }, body: "hi", createdAt: "2026-01-01" }]),
+    reviews: page([{ id: "V1", author: { login: "bob" }, state: "PENDING", body: "", submittedAt: null }, { id: "V2", author: null, state: "APPROVED", body: null, submittedAt: "2026-01-02" }]),
+    reviewThreads: page([{ id: "T1", isResolved: false, isOutdated: true, path: "a", line: null, startLine: null, diffSide: "LEFT", originalLine: 4, viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true,
+      comments: page([{ id: "RC1", author: { login: "bob" }, body: "x", createdAt: "2026-01-03", state: "PENDING" }]) }]),
+    ...extra,
+  } },
+});
+
+{ // The shape the view uses.
+  const pr = normalize(raw(), where);
+  assert.equal(pr.repo, "o/r");
+  assert.equal(pr.state, "DRAFT");
+  assert.equal(pr.author, "ghost", "a deleted account");
+  assert.equal(pr.body, "");
+  assert.equal(pr.checks, null);
+  assert.equal(pr.pendingReviewId, null);
+  assert.deepEqual(pr.reviews, [{ id: "V2", author: "ghost", state: "APPROVED", body: "", at: "2026-01-02" }], "a pending review is not in the conversation");
+  assert.deepEqual(pr.threads[0], { id: "T1", path: "a", line: null, side: "LEFT", originalLine: 4, resolved: false, outdated: true, canResolve: true, canUnresolve: false, canReply: true, comments: [{ id: "RC1", author: "bob", body: "x", at: "2026-01-03", pending: true }] });
+  assert.equal(pr.more, false);
+  assert.equal(normalize(raw({ comments: { pageInfo: { hasNextPage: true }, nodes: [] } }), where).more, true);
+  assert.equal(normalize(raw({ state: "MERGED", isDraft: false, pending: { nodes: [{ id: "V9" }] }, commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] } }), where).checks, "FAILURE");
+  assert.equal(normalize({ repository: { pullRequest: null } }, where), null);
+  assert.equal(normalize(null, where), null);
+}
+{ // URLs.
+  assert.deepEqual(parseUrl("https://github.com/o/r/pull/12"), { host: "github.com", owner: "o", name: "r", number: 12 });
+  assert.deepEqual(parseUrl("https://ghe.corp.example/o/r/pull/3/files"), { host: "ghe.corp.example", owner: "o", name: "r", number: 3 });
+  assert.equal(parseUrl("https://github.com/o/r/issues/12"), null);
+  assert.equal(parseUrl(undefined), null);
+}
+{ // Why gh failed. The texts are what gh 2.x prints.
+  assert.deepEqual(failure({ code: 1, stdout: "", stderr: "failed to run git: fatal: not a git repository (or any of the parent directories): .git\n" }).reason, "no-git");
+  assert.deepEqual(failure({ code: 1, stdout: "", stderr: 'no pull requests found for branch "x"\n' }), { ok: false, reason: "no-pr", message: 'no pull requests found for branch "x"' });
+  assert.equal(failure({ code: 4, stdout: "", stderr: "To get started with GitHub CLI, please run:  gh auth login\n" }).reason, "auth");
+  assert.equal(failure({ code: -1, stdout: "", stderr: 'exec: "gh": executable file not found in $PATH' }).reason, "no-gh");
+  assert.deepEqual(failure({ code: 1, stdout: '{"message":"Unprocessable Entity","errors":["Review Can not approve your own pull request"],"status":"422"}', stderr: "gh: Unprocessable Entity (HTTP 422)\n" }), { ok: false, reason: "error", message: "Review Can not approve your own pull request" });
+  assert.equal(failure({ code: 1, stdout: '{"data":null,"errors":[{"message":"Could not resolve to a node"}]}', stderr: "gh: Could not resolve to a node\n" }).message, "Could not resolve to a node");
+  assert.equal(failure({ code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)\n" }).message, "Not Found (HTTP 404)");
+  assert.equal(failure({ code: 3, stdout: "", stderr: "" }).message, "gh ended with code 3");
+}
+{ // resolve: the folder goes to gh, and the URL gives the pull request.
+  const { github, calls } = fake([{ stdout: '{"number":7,"url":"https://github.com/o/r/pull/7"}' }]);
+  assert.deepEqual(await github.resolve("/repo", "vps"), { ok: true, where });
+  assert.deepEqual(calls[0], { args: ["pr", "view", "--json", "number,url"], options: { cwd: "/repo", on: "vps" } });
+  assert.equal((await fake([{ code: 1, stderr: 'no pull requests found for branch "x"' }]).github.resolve("/repo")).reason, "no-pr");
+  assert.equal((await fake([new Error("failed to spawn gh")]).github.resolve("/repo")).reason, "no-gh", "a gh that cannot start is an answer, not a throw");
+  assert.equal((await fake([{ stdout: "not json" }]).github.resolve("/repo")).ok, false);
+}
+{ // load: one query and the diff. A refused diff leaves the pull request usable.
+  const ok = fake([data(raw()), { stdout: "diff --git a/a b/a\n" }]);
+  const loaded = await ok.github.load(where);
+  assert.equal(loaded.pr.number, 7);
+  assert.equal(loaded.diff, "diff --git a/a b/a\n");
+  assert.equal(field(ok.calls[0], "owner"), "o");
+  assert.equal(field(ok.calls[0], "number"), "7");
+  assert.deepEqual(ok.calls[1].args, ["pr", "diff", "7", "-R", "o/r"]);
+  const refused = await fake([data(raw()), { code: 1, stderr: "could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)" }]).github.load(where);
+  assert.equal(refused.ok, true);
+  assert.equal(refused.diff, null);
+  assert.ok(refused.diffMessage.includes("exceeded the maximum"));
+  assert.equal((await fake([data({ repository: { pullRequest: null } }), {}]).github.load(where)).reason, "no-pr");
+  assert.equal((await fake([{ stdout: "<html>" }, {}]).github.load(where)).message, "gh gave an answer that is not JSON.");
+  const ghe = fake([data(raw()), {}]);
+  await ghe.github.load({ ...where, host: "ghe.corp.example" });
+  assert.deepEqual(ghe.calls[0].args.slice(0, 4), ["api", "--hostname", "ghe.corp.example", "graphql"]);
+  assert.equal(ghe.calls[1].args[4], "ghe.corp.example/o/r");
+}
+{ // A body is a raw field: "@file" and "true" stay text.
+  const { github, calls } = fake([data({}), data({}), data({}), data({})]);
+  const pr = normalize(raw(), where);
+  await github.comment(pr, "@/etc/passwd");
+  assert.equal(calls[0].args[calls[0].args.indexOf("body=@/etc/passwd") - 1], "-f");
+  await github.reply(pr, pr.threads[0], "true");
+  assert.equal(field(calls[1], "thread"), "T1");
+  await github.setResolved(pr, pr.threads[0], true);
+  await github.setResolved(pr, pr.threads[0], false);
+  assert.ok(field(calls[2], "query").includes("resolveReviewThread"));
+  assert.ok(field(calls[3], "query").includes("unresolveReviewThread"));
+}
+{ // submitReview: the three paths, and a failure in the middle.
+  const pr = normalize(raw(), where);
+  const drafts = [{ id: 1, path: "a", body: "one", side: "RIGHT", line: 5, startSide: null, startLine: null }, { id: 2, path: "b", body: "two", side: "RIGHT", line: 9, startSide: "LEFT", startLine: 7 }];
+  const made = data({ addPullRequestReview: { pullRequestReview: { id: "NEW" } } });
+
+  const alone = fake([data({})]); // No drafts, no pending review: one call.
+  assert.equal((await alone.github.submitReview(pr, "APPROVE", "", [])).ok, true);
+  assert.equal(alone.calls.length, 1);
+  assert.equal(field(alone.calls[0], "event"), "APPROVE");
+  assert.equal(field(alone.calls[0], "body"), undefined, "an empty body is not sent");
+
+  const fresh = fake([made, data({}), data({}), data({})]); // Drafts: new review, each draft, submit.
+  const sent = [];
+  assert.equal((await fresh.github.submitReview(pr, "COMMENT", "Sum", drafts, (draft) => sent.push(draft.id))).ok, true);
+  assert.deepEqual(sent, [1, 2]);
+  assert.equal(fresh.calls.length, 4);
+  assert.equal(field(fresh.calls[0], "oid"), "abc");
+  assert.equal(field(fresh.calls[0], "event"), undefined, "a review with no event is pending");
+  assert.deepEqual([field(fresh.calls[1], "review"), field(fresh.calls[1], "line"), field(fresh.calls[1], "startLine"), field(fresh.calls[1], "startSide")], ["NEW", "5", undefined, undefined]);
+  assert.deepEqual([field(fresh.calls[2], "line"), field(fresh.calls[2], "startLine"), field(fresh.calls[2], "startSide")], ["9", "7", "LEFT"]);
+  assert.equal(fresh.calls[2].args[fresh.calls[2].args.indexOf("line=9") - 1], "-F", "a line is a number");
+  assert.deepEqual([field(fresh.calls[3], "review"), field(fresh.calls[3], "event"), field(fresh.calls[3], "body")], ["NEW", "COMMENT", "Sum"]);
+
+  const pending = fake([data({}), data({})]); // GitHub already has a pending review: it is used.
+  assert.equal((await pending.github.submitReview({ ...pr, pendingReviewId: "OLD" }, "COMMENT", "", [drafts[0]])).ok, true);
+  assert.equal(field(pending.calls[0], "review"), "OLD");
+  assert.ok(field(pending.calls[1], "query").includes("submitPullRequestReview"));
+
+  const broken = fake([made, data({}), { code: 1, stdout: '{"errors":[{"message":"line must be part of the diff"}]}' }]); // The second draft fails.
+  const kept = [];
+  const result = await broken.github.submitReview(pr, "COMMENT", "", drafts, (draft) => kept.push(draft.id));
+  assert.deepEqual(result, { ok: false, reason: "error", message: "line must be part of the diff", review: "NEW" });
+  assert.deepEqual(kept, [1], "only the draft that GitHub took is reported");
+  assert.equal(broken.calls.length, 3, "no submit after a failure");
+  assert.equal((await fake([{ code: 1, stderr: "gh: boom" }]).github.submitReview(pr, "COMMENT", "", drafts)).review, undefined);
+}
+console.log("github: ok");

@@ -37,6 +37,7 @@
     "cmd-shift-/": "app.help",
     "cmd-b": "layout.toggle:sidebar",
     "cmd-shift-b": "mod.open:briefing",
+    "cmd-shift-r": { "command": "pane.split", "args": { "direction": "right", "mod": "pr" } },
     "cmd-=": "app.zoom_in",
     "cmd-+": "app.zoom_in",
     "cmd--": "app.zoom_out",

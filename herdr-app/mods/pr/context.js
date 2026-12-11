@@ -3,7 +3,8 @@
 //
 // Other people write the comments and the code of a pull request, so the text is not
 // trusted: an escape sequence in it could end the bracketed paste and type keys of
-// its own. sanitize() removes every control and format character but newline and tab.
+// its own. sanitize() removes every control and format character but newline and tab,
+// and half of a surrogate pair (what a cut in the middle of an emoji leaves).
 
 import { isLine } from "./diff.js";
 import { targetLabel } from "./review.js";
@@ -11,12 +12,12 @@ import { targetLabel } from "./review.js";
 export const MAX_LENGTH = 20000;
 
 export function sanitize(text) {
-  return String(text ?? "").replace(/\r\n?/g, "\n").replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, "").replace(/[^\P{Cc}\n\t]/gu, "");
+  return String(text ?? "").replace(/\r\n?/g, "\n").replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/gu, "").replace(/[^\P{Cc}\n\t]/gu, "");
 }
 
 function finish(parts) {
   const text = sanitize(parts.join("\n")).trim();
-  return (text.length > MAX_LENGTH ? text.slice(0, MAX_LENGTH) + "\n… (cut: the block was longer than " + MAX_LENGTH + " characters)" : text) + "\n";
+  return (text.length > MAX_LENGTH ? sanitize(text.slice(0, MAX_LENGTH)) + "\n… (cut: the block was longer than " + MAX_LENGTH + " characters)" : text) + "\n";
 }
 
 const head = (pr) => "PR " + pr.repo + "#" + pr.number + ' "' + pr.title + '" (' + pr.head + " → " + pr.base + ")";

@@ -68,9 +68,8 @@ assert.equal((await github.setResolved(pr, again, false)).ok, true);
 // GitHub already has a pending review (made here with a failed draft): the next submit uses it.
 const half = await github.submitReview(pr, "COMMENT", "", [{ id: 3, path: "no/such/file", side: "RIGHT", line: 1, startSide: null, startLine: null, body: "never" }]);
 assert.equal(half.ok, false);
-assert.equal(typeof half.review, "string", "the pending review stays for the next try");
 ({ pr } = await load(found.where));
-assert.equal(pr.pendingReviewId, half.review);
+assert.equal(typeof pr.pendingReviewId, "string", "the pending review stays for the next try");
 const second = await github.submitReview(pr, "COMMENT", "second review " + stamp, [{ id: 4, ...single, body: "after pending " + stamp }]);
 assert.equal(second.ok, true, second.message);
 ({ pr } = await load(found.where));

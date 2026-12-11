@@ -1,6 +1,7 @@
 // Stands in for Herdr in main.test.mjs: one module for "gpui-kit", "gpui-base" and
-// "herdr". An element takes any builder call and keeps the handlers given to it, so a
-// test can press a button by its id. Not loaded by Herdr.
+// "herdr". An element takes any builder call and keeps its handlers, its texts and its
+// children. After a draw, only what is attached to the root counts: a test can press a
+// button by its id only if the button is on screen. Not loaded by Herdr.
 
 export const world = {};
 
@@ -8,7 +9,7 @@ export function reset(overrides = {}) {
   Object.assign(world, {
     props: null, panes: [], focused: null, agents: [], window: { visible: true, active: true },
     gh: async () => ({ code: 0, stdout: "", stderr: "" }),
-    calls: [], runs: [], notices: [], clipboard: null, commands: [], waiting: null,
+    calls: [], runs: [], notices: [], clipboard: null, waiters: [],
     clicks: new Map(), itemClick: null, selections: new Map(), keys: null, texts: [], timers: [], tasks: [], notified: 0, focusedView: 0,
     storage: world.storage ?? new Map(),
   }, overrides);
@@ -23,35 +24,59 @@ globalThis.localStorage = {
 
 // ---- gpui-kit and gpui-base ---------------------------------------------------
 
-function element(state = {}) {
+const states = new WeakMap();
+const HANDLERS = new Set(["on_click", "on_item_click", "on_key_down", "on_selection_change"]);
+
+function attach(state, kid) {
+  if (typeof kid === "string") return state.texts.push(kid);
+  const inner = states.get(kid);
+  if (!inner) throw new Error("child() needs an element or a string, not " + String(kid));
+  state.kids.push(inner);
+}
+
+function element(seed = {}) {
+  const state = { id: undefined, handlers: {}, texts: [], kids: [], ...seed };
   const proxy = new Proxy(function () {}, {
     get(_target, name) {
       if (name === "then") return undefined;
       return (...args) => {
         if (name === "id") state.id = args[0];
-        else if (name === "on_click") world.clicks.set(state.id, args[0]);
-        else if (name === "on_item_click") world.itemClick = args[0];
-        else if (name === "on_key_down") world.keys = args[0];
-        else if (name === "on_selection_change") world.selections.set(state.id, args[0]);
+        else if (HANDLERS.has(name)) state.handlers[name] = args[0];
         else if (name === "when") { if (args[0]) args[1](proxy); }
         else if (name === "hover") args[0](element());
-        else if (name === "child" && typeof args[0] === "string") world.texts.push(args[0]);
-        else if (name === "children" && !Array.isArray(args[0])) throw new Error("children() needs an array");
+        else if (name === "child") attach(state, args[0]);
+        else if (name === "children") { if (!Array.isArray(args[0])) throw new Error("children() needs an array"); for (const kid of args[0]) attach(state, kid); }
         return proxy;
       };
     },
   });
+  states.set(proxy, state);
   return proxy;
+}
+
+// What is on screen: the texts and the handlers of the root and of everything attached to it.
+function collect(root) {
+  world.clicks.clear(); world.selections.clear(); world.itemClick = null; world.keys = null; world.texts = [];
+  const walk = (state) => {
+    world.texts.push(...state.texts);
+    const { on_click, on_item_click, on_key_down, on_selection_change } = state.handlers;
+    if (on_click) { if (world.clicks.has(state.id)) throw new Error("two elements with a click have the id " + state.id); world.clicks.set(state.id, on_click); }
+    if (on_selection_change) world.selections.set(state.id, on_selection_change);
+    if (on_item_click) world.itemClick = on_item_click;
+    if (on_key_down) world.keys = on_key_down;
+    state.kids.forEach(walk);
+  };
+  walk(states.get(root));
 }
 
 export class View {}
 export const div = () => element(), v_flex = () => element(), h_flex = () => element();
 export const Scrollbar = { vertical: () => element() };
-export const TextView = { markdown: (id, text) => { if (typeof text !== "string") throw new Error("markdown needs text"); world.texts.push(text); return element({ id }); } };
+export const TextView = { markdown: (id, text) => { if (typeof text !== "string") throw new Error("markdown needs text"); return element({ id, texts: [text] }); } };
 export const Textarea = { new: () => element() };
 export const TextareaState = { new: () => {
   let value = ""; const handlers = {};
-  return { value: () => value, set_value: (next) => { value = next; }, on: (event, handler) => { handlers[event] = handler; return true; }, emit: (event, cx) => handlers[event]?.({}, cx) };
+  return { set_rows() {}, value: () => value, set_value: (next) => { if (typeof next !== "string") throw new Error("set_value needs text"); value = next; }, on: (event, handler) => { handlers[event] = handler; return true; }, emit: (event, cx) => handlers[event]?.({}, cx) };
 } };
 export const VirtualListScrollHandle = { new: () => ({ scrolled: [], scroll_to_item(index) { this.scrolled.push(index); }, offset: () => ({ x: 0, y: 0 }), viewport_size: () => ({ width: 0, height: 0 }) }) };
 
@@ -61,7 +86,11 @@ export function v_virtual_list(_id, count, _size, getKey, render) {
   for (let index = 0; index < count; index++) { const key = getKey(index); if (keys.has(key)) throw new Error("duplicate item key " + key); keys.add(key); }
   const drawn = render({ start: 0, end: count });
   if (drawn.length !== count) throw new Error("the list drew " + drawn.length + " of " + count + " items");
-  return element();
+  // A handler in a row throws in Herdr (the rows are built again each frame).
+  const bare = (state) => { if (Object.keys(state.handlers).length) throw new Error("a handler inside a virtual list row"); state.kids.forEach(bare); };
+  const list = element();
+  for (const row of drawn) { bare(states.get(row)); attach(states.get(list), row); }
+  return list;
 }
 
 // ---- herdr --------------------------------------------------------------------
@@ -77,7 +106,7 @@ export const checking = () => false;
 export const run = (name, args) => { world.runs.push([name, args]); return null; };
 export const notify = (notice) => { world.notices.push(notice); return "n"; };
 export const exec = async (command, args, options) => { world.calls.push({ command, args, options }); return world.gh(args, options); };
-export const nextCommand = () => new Promise((resolve) => { if (world.commands.length) resolve(world.commands.shift()); else world.waiting = resolve; });
+export const nextCommand = () => new Promise((resolve) => { world.waiters.push(resolve); });
 
 // ---- What a test does ---------------------------------------------------------
 
@@ -108,15 +137,16 @@ export function mount(View) {
   const ui = {
     view,
     // Draws the view and returns every text it showed, as one string.
-    draw() { world.clicks.clear(); world.selections.clear(); world.itemClick = null; world.texts = []; view.render(cx); return world.texts.join("\n"); },
+    draw() { collect(view.render(cx)); return world.texts.join("\n"); },
     async click(id) { ui.draw(); const handler = world.clicks.get(id); if (!handler) throw new Error("no button " + id); handler({}, cx); await settle(); return ui.draw(); },
     has(id) { ui.draw(); return world.clicks.has(id); },
     async item(key) { ui.draw(); world.itemClick(key, cx); await settle(); return ui.draw(); },
     async pick(id, text) { ui.draw(); world.selections.get(id)(text === null ? null : { text }, cx); return ui.draw(); },
     async key(key, modifiers = {}) { ui.draw(); world.keys({ key, modifiers: { shift: false, control: false, alt: false, platform: false, ...modifiers } }, cx); await settle(); return ui.draw(); },
-    async command(name) { const waiting = world.waiting; world.waiting = null; if (waiting) waiting(name); else world.commands.push(name); await new Promise((resolve) => setTimeout(resolve)); await settle(); return ui.draw(); },
+    // A command goes to every view, as "herdr-app do pr.<name>" does.
+    async command(name) { for (const waiter of world.waiters.splice(0)) waiter(name); await new Promise((resolve) => setTimeout(resolve)); await settle(); return ui.draw(); },
     async tick() { for (const tick of world.timers) tick(cx); await settle(); return ui.draw(); },
-    type(text) { view.input.set_value(text); },
+    type(text) { view.input.set_value(text); view.input.emit("change", cx); },
   };
   return ui;
 }

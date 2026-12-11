@@ -11,6 +11,10 @@ export const itemKey = (item) => item.kind === "thread" ? "t" + item.thread.id :
 // The rows of the diff, with one item for each thread and each draft after the line
 // it is on. A thread on a line that the diff no longer shows goes below its file
 // header. A thread on a file that is not in the diff gets no item.
+//
+// A draft is a comment that GitHub does not have yet, so it must sit on the code it
+// was written for: the draft keeps the text of its line. A draft whose line left the
+// diff, or now has other text (a push changed the code), is in "unplaced".
 export function layoutItems(diff, threads, drafts) {
   const anchors = new Map();
   for (const row of diff.rows) {
@@ -28,7 +32,12 @@ export function layoutItems(diff, threads, drafts) {
     after.get(at).push(item);
   };
   for (const thread of threads) place({ kind: "thread", thread }, thread.path, thread.side, thread.line);
-  for (const draft of drafts) place({ kind: "draft", draft }, draft.path, draft.side, draft.line);
+  const unplaced = [];
+  for (const draft of drafts) {
+    const row = anchors.get(lineKey(draft.path, draft.side, draft.line));
+    if (row === undefined || (typeof draft.text === "string" && diff.rows[row].text !== draft.text)) unplaced.push(draft);
+    else place({ kind: "draft", draft }, draft.path, draft.side, draft.line);
+  }
   const items = [], at = new Map(), fileAt = [], threadAt = [];
   for (const row of diff.rows) {
     if (row.kind === "file") fileAt.push(items.length);
@@ -38,10 +47,11 @@ export function layoutItems(diff, threads, drafts) {
       items.push(item);
     }
   }
-  return { items, at, fileAt, threadAt };
+  return { items, at, fileAt, threadAt, unplaced };
 }
 
-// What GitHub needs to put a comment on items[a..b], or why it cannot take one.
+// What GitHub needs to put a comment on items[a..b], with the text of its last line,
+// or why the selection cannot take a comment.
 export function commentTarget(diff, items, a, b) {
   const picked = items.slice(a, b + 1);
   const lines = picked.filter(isLine);
@@ -52,7 +62,7 @@ export function commentTarget(diff, items, a, b) {
   const position = (row) => row.kind === "del" ? { side: "LEFT", line: row.old } : { side: "RIGHT", line: row.new };
   const start = position(lines[0]), end = position(lines[lines.length - 1]);
   const single = lines.length === 1;
-  return { path: diff.files[lines[0].file].path, side: end.side, line: end.line, startSide: single ? null : start.side, startLine: single ? null : start.line };
+  return { path: diff.files[lines[0].file].path, side: end.side, line: end.line, startSide: single ? null : start.side, startLine: single ? null : start.line, text: lines[lines.length - 1].text };
 }
 
 // "L5" or "L5-L9", with "old" for a position on the left side.

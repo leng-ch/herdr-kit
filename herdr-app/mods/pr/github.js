@@ -5,12 +5,12 @@
 // A call never throws: it resolves { ok: true, ... } or { ok: false, message }.
 
 const FIELDS = "id number title body url state isDraft author{login} headRefName baseRefName headRefOid reviewDecision additions deletions changedFiles viewerDidAuthor";
-const QUERY = "query($owner:String!,$name:String!,$number:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$number){" + FIELDS
+const QUERY = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){" + FIELDS
   + " commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
   + " pending:reviews(states:[PENDING],first:1){nodes{id}}"
   + " comments(first:100){pageInfo{hasNextPage} nodes{id author{login} body createdAt}}"
   + " reviews(first:100){pageInfo{hasNextPage} nodes{id author{login} state body submittedAt}}"
-  + " reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved isOutdated path line startLine diffSide originalLine viewerCanResolve viewerCanUnresolve viewerCanReply"
+  + " reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved isOutdated path line diffSide viewerCanResolve viewerCanUnresolve viewerCanReply"
   + " comments(first:50){pageInfo{hasNextPage} nodes{id author{login} body createdAt state}}}}}}}";
 
 const MUTATIONS = {
@@ -25,16 +25,22 @@ const MUTATIONS = {
 
 const login = (author) => author?.login ?? "ghost";
 
+// A body as GitHub can take it: gh cannot pass a NUL, and no comment needs a control character.
+const clean = (body) => String(body ?? "").replace(/[^\P{Cc}\n\t]/gu, "");
+
+// What the diff of a pull request depends on. While it is the same, the diff is the same.
+export const diffKey = (pr) => pr.headOid + "\n" + pr.base;
+
 // The pull request as the view uses it, from the answer to QUERY.
 export function normalize(data, where) {
   const raw = data?.repository?.pullRequest;
   if (!raw) return null;
-  const threads = raw.reviewThreads.nodes.map((thread) => ({
+  // GitHub can give a thread with no comment (its only comment is in a review that was deleted).
+  const threads = raw.reviewThreads.nodes.filter((thread) => thread.comments.nodes.length).map((thread) => ({
     id: thread.id,
     path: thread.path,
     line: thread.line ?? null,
     side: thread.diffSide ?? "RIGHT",
-    originalLine: thread.originalLine ?? null,
     resolved: thread.isResolved,
     outdated: thread.isOutdated,
     canResolve: thread.viewerCanResolve,
@@ -60,7 +66,6 @@ export function normalize(data, where) {
     additions: raw.additions,
     deletions: raw.deletions,
     changedFiles: raw.changedFiles,
-    viewer: data.viewer?.login ?? null,
     mine: raw.viewerDidAuthor,
     pendingReviewId: raw.pending.nodes[0]?.id ?? null,
     comments: raw.comments.nodes.map((comment) => ({ id: comment.id, author: login(comment.author), body: comment.body, at: comment.createdAt })),
@@ -124,6 +129,15 @@ export function createGithub(run) {
     }
   }
 
+  // gh refuses a diff that has an escape character in its code unless it is told to
+  // allow them. Nothing here prints the diff to a terminal. An older gh does not know
+  // the flag: then the call goes again with no flag.
+  async function diff(where, options) {
+    const args = ["pr", "diff", String(where.number), "-R", (where.host === "github.com" ? "" : where.host + "/") + where.owner + "/" + where.name];
+    const result = await gh([...args, "--allow-escape-sequences"], options);
+    return result.code !== 0 && /unknown flag/i.test(result.stderr) ? gh(args, options) : result;
+  }
+
   return {
     // The pull request of the branch that is checked out in cwd.
     async resolve(cwd, on) {
@@ -135,28 +149,33 @@ export function createGithub(run) {
     },
 
     // The pull request and its diff. A diff that GitHub refuses (too large) leaves
-    // the rest usable: diff is null and diffMessage says why.
-    async load(where, options) {
-      const [answer, diff] = await Promise.all([
-        graphql(where, QUERY, { owner: where.owner, name: where.name }, { number: where.number }, options),
-        gh(["pr", "diff", String(where.number), "-R", (where.host === "github.com" ? "" : where.host + "/") + where.owner + "/" + where.name], options),
-      ]);
+    // the rest usable: diff is null and diffMessage says why. known is { key, diff }
+    // from the last load: when the key (see diffKey) is the same, the diff is not
+    // downloaded again.
+    async load(where, options, known) {
+      const query = graphql(where, QUERY, { owner: where.owner, name: where.name }, { number: where.number }, options);
+      const first = known ? null : diff(where, options);
+      const [answer, fresh] = await Promise.all([query, first]);
       if (!answer.ok) return answer;
       const pr = normalize(answer.data, where);
       if (!pr) return { ok: false, reason: "no-pr", message: "GitHub has no pull request " + where.owner + "/" + where.name + "#" + where.number + "." };
-      return { ok: true, pr, diff: diff.code === 0 ? diff.stdout : null, diffMessage: diff.code === 0 ? null : failure(diff).message };
+      if (known && known.key === diffKey(pr)) return { ok: true, pr, diff: known.diff, diffMessage: null };
+      const result = fresh ?? await diff(where, options);
+      return { ok: true, pr, diff: result.code === 0 ? result.stdout : null, diffMessage: result.code === 0 ? null : failure(result).message };
     },
 
-    comment: (pr, body) => graphql(pr, MUTATIONS.comment, { subject: pr.id, body }),
-    reply: (pr, thread, body) => graphql(pr, MUTATIONS.reply, { thread: thread.id, body }),
+    comment: (pr, body) => graphql(pr, MUTATIONS.comment, { subject: pr.id, body: clean(body) }),
+    reply: (pr, thread, body) => graphql(pr, MUTATIONS.reply, { thread: thread.id, body: clean(body) }),
     setResolved: (pr, thread, resolved) => graphql(pr, resolved ? MUTATIONS.resolve : MUTATIONS.unresolve, { thread: thread.id }),
 
     // Submits a review with the draft comments. The steps are: get a pending review
     // (the one GitHub already has, or a new one), add each draft, submit. sent(draft)
     // is called after GitHub took a draft, so a second try after a failure sends only
-    // the remaining drafts. The result has "review" when a pending review now exists.
+    // the remaining drafts. A failure can leave a pending review on GitHub: the next
+    // load reports it (pendingReviewId), and the next submit uses it.
     async submitReview(pr, event, body, drafts, sent = () => {}) {
       let review = pr.pendingReviewId;
+      body = clean(body);
       if (!review && !drafts.length) return graphql(pr, MUTATIONS.addReview, { pr: pr.id, event, body: body || null });
       if (!review) {
         const made = await graphql(pr, MUTATIONS.addReview, { pr: pr.id, oid: pr.headOid });
@@ -164,12 +183,11 @@ export function createGithub(run) {
         review = made.data.addPullRequestReview.pullRequestReview.id;
       }
       for (const draft of drafts) {
-        const added = await graphql(pr, MUTATIONS.addThread, { review, path: draft.path, body: draft.body, side: draft.side, startSide: draft.startSide }, { line: draft.line, startLine: draft.startLine });
-        if (!added.ok) return { ...added, review };
+        const added = await graphql(pr, MUTATIONS.addThread, { review, path: draft.path, body: clean(draft.body), side: draft.side, startSide: draft.startSide }, { line: draft.line, startLine: draft.startLine });
+        if (!added.ok) return added;
         sent(draft);
       }
-      const done = await graphql(pr, MUTATIONS.submit, { review, event, body: body || null });
-      return done.ok ? done : { ...done, review };
+      return graphql(pr, MUTATIONS.submit, { review, event, body: body || null });
     },
   };
 }

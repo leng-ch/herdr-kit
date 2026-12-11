@@ -11,9 +11,9 @@ import { exec, theme, settings, props, panes, focused, agents, run, notify, next
 import { parseDiff, isLine } from "./diff.js";
 import { layoutItems, itemKey, commentTarget, targetLabel, timeline } from "./review.js";
 import { linesBlock, threadBlock, commentBlock, reviewBlock, descriptionBlock, draftBlock, textBlock } from "./context.js";
-import { createGithub } from "./github.js";
+import { createGithub, diffKey } from "./github.js";
 
-const STALE_MS = 120000;   // A shown pull request is read again after this long.
+const STALE_MS = 120000;   // A pull request in the shown tab of an active window is read again after this long.
 const TICK_MS = 15000;
 const MAX_CARDS = 100;     // The conversation shows the newest entries.
 const MAX_LINE = 2000;     // A longer line of the diff is cut on screen.
@@ -21,7 +21,7 @@ const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "�
 
 // The screen when there is no pull request to show: reason -> [what, what to do].
 const EMPTY = {
-  "no-terminal": ["No terminal in this tab.", "Open this pane beside an agent or a shell."],
+  "no-terminal": ["No terminal in this tab.", "Open this pane beside an agent or a shell, then press Refresh."],
   "no-git": ["This folder is not a git repository.", "Go to a repository in the terminal, then press Refresh."],
   "no-pr": ["This branch has no pull request.", "Open one with: gh pr create"],
   "no-remote": ["This repository has no GitHub remote.", ""],
@@ -39,9 +39,16 @@ const rowHeight = (size) => Math.ceil(size * 1.8);
 const charWidth = (size) => size * 0.64;
 // Text draws a tab as nothing: pad each to the next 4-column stop.
 const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
+// Code can hold a control character (an escape sequence in a test, a form feed): it shows as a dot.
+const printable = (text) => untab(text).replace(/\p{Cc}/gu, "·");
 const firstLine = (text) => text.trim().split("\n")[0].slice(0, 160);
 const when = (iso) => (iso ? iso.slice(0, 10) + " " + iso.slice(11, 16) : "");
+const quote = (text) => "“" + (text.length > 80 ? text.slice(0, 80) + "…" : text) + "”";
 const machineOf = (terminal) => (terminal?.includes("/") ? terminal.split("/")[0] : null);
+
+// The pr pane that the person used last. A command ("pr.send", a key of keys.json) goes
+// to every pr pane on screen; with two in one tab, only this one acts on it.
+let latest = null;
 
 export default class PullRequest extends View {
   init(_props, cx) {
@@ -61,6 +68,7 @@ export default class PullRequest extends View {
     this.busy = null;             // the label of the write that runs
     this.note = null;             // { text, error }
     this.loading = false;
+    this.again = null;            // "reuse" | "fresh": a load that was asked for while another one ran
     this.typing = false;
     this.serial = 0;
     this.focus = cx.focus_handle();
@@ -68,13 +76,28 @@ export default class PullRequest extends View {
     this.input = TextareaState.new({ placeholder: "Write here…", rows: 3 });
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    // "Confirm" is for the text that the question showed, so other text takes the question away.
+    this.input.on("change", (_e, cx) => {
+      if (!this.confirm) return;
+      this.confirm = null;
+      this.note = { text: "The text changed. Press the button again.", error: true };
+      cx.notify();
+    });
     const given = props() ?? {};
     const [owner, name] = String(given.repo ?? "").split("/");
     this.fixed = owner && name && Number.isInteger(given.number) ? { host: given.host ?? "github.com", owner, name, number: given.number } : null;
+    // Herdr does not tell a pane mod which pane it is in. A terminal in the props says
+    // it. Without one, the pane is in the shown tab when a person opens it. After a
+    // reload of the mod it can be in a tab that is not shown: then the tab is the only
+    // one with a pr pane, or it is not known until the person uses the pane (see touch).
+    const all = panes(), shown = focused()?.tab, tabs = [...new Set(all.filter((pane) => pane.mod === "pr").map((pane) => pane.tab))];
+    this.bound = Boolean(given.terminal);
+    this.tab = (given.terminal && all.find((pane) => pane.terminal === given.terminal)?.tab) || (tabs.includes(shown) || !tabs.length ? shown : tabs.length === 1 ? tabs[0] : null) || null;
+    latest = this;
     this.terminal = given.terminal ?? this.findTerminal();
     if (checking()) return;
     cx.spawn((cx) => this.load(cx));
-    cx.spawn(async (cx) => { for (;;) { this.act(await nextCommand(), cx); cx.notify(); } });
+    cx.spawn(async (cx) => { for (;;) { const command = await nextCommand(); if (this.owns()) this.act(command, cx); cx.notify(); } });
     cx.timer.every(TICK_MS, (cx) => this.tick(cx));
   }
 
@@ -82,8 +105,7 @@ export default class PullRequest extends View {
 
   // The agent of the tab, else its first terminal.
   findTerminal() {
-    const tab = focused()?.tab;
-    const here = panes().filter((pane) => pane.tab === tab && pane.terminal);
+    const here = panes().filter((pane) => pane.tab === this.tab && pane.terminal);
     return (here.find((pane) => pane.status) ?? here[0])?.terminal ?? null;
   }
 
@@ -91,8 +113,33 @@ export default class PullRequest extends View {
     return (this.terminal && panes().find((pane) => pane.terminal === this.terminal)) || null;
   }
 
-  async load(cx, quiet = false) {
-    if (this.loading) return;
+  // The person used this pane: it is the one that acts on commands, and the pane with
+  // the focus is this one, which says for sure which tab it is in.
+  touch(cx) {
+    latest = this;
+    if (this.bound) return;
+    const now = focused(), mine = panes().find((pane) => pane.pane === now?.pane && pane.mod === "pr");
+    if (!mine) return;
+    this.bound = true;
+    if (mine.tab === this.tab) return;
+    this.tab = mine.tab;
+    this.terminal = this.findTerminal();
+    this.where = null;
+    this.reload(cx, false);
+  }
+
+  // See "latest". One pr pane in the shown tab needs no rule.
+  owns() {
+    const tab = focused()?.tab;
+    return latest === this || panes().filter((pane) => pane.mod === "pr" && pane.tab === tab).length < 2;
+  }
+
+  // quiet: the screen stays while gh works. reuse: nothing says that the branch or
+  // the commit changed, so the lookup of the pull request and its diff are kept.
+  async load(cx, quiet = false, reuse = false) {
+    // One load at a time. A load that is asked for meanwhile runs after this one: a
+    // write that ended during it must show.
+    if (this.loading) { this.again = reuse && this.again !== "fresh" ? "reuse" : "fresh"; return; }
     this.loading = true;
     if (!quiet) { this.phase = "loading"; this.note = null; }
     cx.notify();
@@ -103,12 +150,19 @@ export default class PullRequest extends View {
         if (!this.termPane()) this.terminal = this.findTerminal();
         const pane = this.termPane();
         if (!pane?.cwd) return this.fail("no-terminal", "", quiet);
+        const same = reuse && this.where && this.seen?.cwd === pane.cwd && this.seen?.branch === pane.branch;
         this.seen = { cwd: pane.cwd, branch: pane.branch };
-        const found = await this.github.resolve(pane.cwd, on);
-        if (!found.ok) return this.fail(found.reason, found.message, quiet);
-        where = found.where;
+        if (!same) {
+          this.where = null;
+          const found = await this.github.resolve(pane.cwd, on);
+          if (!found.ok) return this.fail(found.reason, found.message, quiet);
+          this.where = found.where;
+        }
+        where = this.where;
       }
-      const loaded = await this.github.load(where, { on });
+      const shown = this.pr && this.pr.host === where.host && this.pr.repo === where.owner + "/" + where.name && this.pr.number === where.number;
+      const known = reuse && shown && this.diffText !== null ? { key: diffKey(this.pr), diff: this.diffText } : undefined;
+      const loaded = await this.github.load(where, { on }, known);
       if (!loaded.ok) return this.fail(loaded.reason, loaded.message, quiet);
       this.show(loaded);
     } catch (error) {
@@ -118,17 +172,20 @@ export default class PullRequest extends View {
       this.loadedAt = Date.now();
       cx.notify();
     }
+    const again = this.again;
+    this.again = null;
+    if (again) await this.load(cx, Boolean(this.pr), again === "reuse");
   }
 
   // From a click, a key or the timer: their cx ends with them, so the work gets its own.
-  reload(cx, quiet = Boolean(this.pr)) {
-    cx.spawn((cx) => this.load(cx, quiet));
+  reload(cx, reuse) {
+    cx.spawn((cx) => this.load(cx, Boolean(this.pr), reuse));
   }
 
-  // The person asked for it: the last message goes.
+  // The person asked for it: the last message goes, and everything is read again.
   refresh(cx) {
     this.note = null;
-    this.reload(cx);
+    this.reload(cx, false);
   }
 
   // A refresh in the background that fails keeps the pull request on screen.
@@ -143,9 +200,9 @@ export default class PullRequest extends View {
 
   show({ pr, diff, diffMessage }) {
     const key = "drafts:" + pr.host + "/" + pr.repo + "#" + pr.number;
+    this.drafts = readDrafts(key); // Each time: another pane on the same pull request can change them.
     if (key !== this.draftKey) {
       this.draftKey = key;
-      this.drafts = readDrafts(key);
       this.sel = this.picked = this.confirm = null;
       this.diffText = null;
       this.view = "conversation";
@@ -153,8 +210,9 @@ export default class PullRequest extends View {
     if (diff !== this.diffText) {
       this.diffText = diff;
       this.diff = parseDiff(diff ?? "");
-      const size = (text) => { let n = 0, column = 0; for (const ch of text.slice(0, MAX_LINE)) { column = ch === "\t" ? column - column % 4 + 4 : column + 1; n = column; } return n; };
-      this.longest = this.diff.rows.reduce((most, row) => (isLine(row) ? Math.max(most, size(row.text)) : most), 0);
+      // The widest line, in columns: enough room for it, with every tab at its full four.
+      const columns = (text) => Math.min(text.length, MAX_LINE) + (text.includes("\t") ? 3 * (text.split("\t").length - 1) : 0);
+      this.longest = this.diff.rows.reduce((most, row) => (isLine(row) ? Math.max(most, columns(row.text)) : most), 0);
       this.digits = Math.max(3, String(this.diff.rows.reduce((most, row) => Math.max(most, row.new ?? 0, row.old ?? 0), 0)).length);
       if (this.sel?.kind === "lines") this.sel = null;
     }
@@ -172,16 +230,17 @@ export default class PullRequest extends View {
       : sel.kind === "thread" ? !this.pr.threads.some((thread) => thread.id === sel.id)
       : sel.kind === "draft" ? !this.drafts.some((draft) => draft.id === sel.id)
       : sel.id !== "body" && !this.entries.some((entry) => entry.key === sel.id));
-    if (gone) this.sel = null;
+    if (gone) this.sel = this.confirm = null; // A question about a thing that is gone goes with it.
   }
 
   tick(cx) {
     const shown = window();
     if (shown?.visible === false || shown?.active === false) return;
+    if (focused()?.tab !== this.tab) return; // The pane is in a tab that is not shown.
     if (this.loading || this.busy || this.confirm || this.typing) return;
     const pane = this.termPane();
     const moved = !this.fixed && pane && this.seen && (pane.cwd !== this.seen.cwd || pane.branch !== this.seen.branch);
-    if (moved || Date.now() - (this.loadedAt ?? 0) > STALE_MS) this.reload(cx);
+    if (moved || Date.now() - (this.loadedAt ?? 0) > STALE_MS) this.reload(cx, true);
   }
 
   // ---- Selection --------------------------------------------------------------
@@ -195,6 +254,7 @@ export default class PullRequest extends View {
   thread(id) { return this.pr.threads.find((thread) => thread.id === id); }
 
   select(sel, cx) {
+    this.touch(cx);
     this.sel = sel;
     this.picked = this.confirm = this.note = null;
     cx.notify();
@@ -290,9 +350,9 @@ export default class PullRequest extends View {
 
   text() { return this.input.value().trim(); }
 
-  // A public write: it runs after "Confirm".
-  ask(label, action, cx) {
-    this.confirm = { label, action };
+  // A public write: it runs after "Confirm". question is what the bar asks, label what the write is.
+  ask(question, label, action, cx) {
+    this.confirm = { question, label, action };
     this.note = null;
     cx.notify();
   }
@@ -320,14 +380,14 @@ export default class PullRequest extends View {
       this.busy = null;
       this.note = result.ok ? { text: "Done: " + label } : { text: result.message, error: true };
       cx.notify();
-      await this.load(cx, true);
+      await this.load(cx, true, true);
     });
   }
 
   comment(cx) {
     const body = this.text(), pr = this.pr;
     if (!body) { this.note = { text: "Write the comment first.", error: true }; return cx.notify(); }
-    this.ask("Post this comment on " + pr.repo + "#" + pr.number + "?", async () => {
+    this.ask("Post this comment on " + pr.repo + "#" + pr.number + "? " + quote(body), "Comment", async () => {
       const result = await this.github.comment(pr, body);
       if (result.ok) this.input.set_value("");
       return result;
@@ -335,9 +395,10 @@ export default class PullRequest extends View {
   }
 
   reply(cx) {
-    const body = this.text(), pr = this.pr, thread = this.thread(this.sel.id);
+    const body = this.text(), pr = this.pr, thread = this.sel?.kind === "thread" ? this.thread(this.sel.id) : null;
+    if (!thread) return; // A press on a button of a frame from before the thread went away.
     if (!body) { this.note = { text: "Write the reply first.", error: true }; return cx.notify(); }
-    this.ask("Post this reply on " + thread.path + (thread.line == null ? "" : ":" + thread.line) + "?", async () => {
+    this.ask("Post this reply on " + thread.path + (thread.line == null ? "" : ":" + thread.line) + "? " + quote(body), "Reply", async () => {
       const result = await this.github.reply(pr, thread, body);
       if (result.ok) this.input.set_value("");
       return result;
@@ -354,21 +415,26 @@ export default class PullRequest extends View {
 
   // A draft stays on this machine until the review is submitted.
   addDraft(cx) {
+    if (this.sel?.kind !== "lines") return;
     const body = this.text();
     const [a, b] = this.range();
     const target = commentTarget(this.diff, this.layout.items, a, b);
     if (target.error || !body) { this.note = { text: target.error ?? "Write the comment first.", error: true }; return cx.notify(); }
-    const draft = { id: Date.now().toString(36) + "-" + this.serial++, ...target, body };
-    this.drafts.push(draft);
+    const draft = { id: Date.now().toString(36) + "-" + this.serial++ + "-" + Math.random().toString(36).slice(2, 6), ...target, body };
+    this.drafts = [...readDrafts(this.draftKey), draft]; // Read first: another pane can have a draft that this one did not see.
     writeDrafts(this.draftKey, this.drafts);
     this.input.set_value("");
     this.relayout();
     this.select({ kind: "draft", id: draft.id }, cx);
   }
 
-  dropDraft(id) {
-    this.drafts = this.drafts.filter((draft) => draft.id !== id);
-    writeDrafts(this.draftKey, this.drafts);
+  // key says which pull request the draft is of: a submit that ends after the pane
+  // went to another pull request must not touch the drafts on screen.
+  dropDraft(id, key = this.draftKey) {
+    const kept = readDrafts(key).filter((draft) => draft.id !== id);
+    writeDrafts(key, kept);
+    if (key !== this.draftKey) return;
+    this.drafts = kept;
     if (this.pr) this.relayout();
   }
 
@@ -382,6 +448,8 @@ export default class PullRequest extends View {
     const pr = this.pr;
     if (pr.state !== "OPEN" && pr.state !== "DRAFT") return "The pull request is " + pr.state.toLowerCase() + ".";
     if (event !== "COMMENT" && pr.mine) return "GitHub does not let you review your own pull request this way.";
+    const lost = this.layout.unplaced.length;
+    if (lost) return lost + (lost === 1 ? " draft comment does" : " draft comments do") + " not match the diff now. Delete " + (lost === 1 ? "it" : "them") + " first.";
     if (event === "COMMENT" && !this.drafts.length && !pr.pendingReviewId && !this.summary()) return "Add a comment to a line, or write a summary in the box.";
     if (event === "REQUEST_CHANGES" && !this.drafts.length && !pr.pendingReviewId && !this.summary()) return "Say what must change: add a comment to a line, or write a summary in the box.";
     return null;
@@ -390,10 +458,10 @@ export default class PullRequest extends View {
   submit(event, cx) {
     const why = this.blocked(event);
     if (why) { this.note = { text: why, error: true }; return cx.notify(); }
-    const pr = this.pr, body = this.summary(), count = this.drafts.length;
+    const pr = this.pr, body = this.summary(), count = this.drafts.length, key = this.draftKey;
     const parts = [count ? count + (count === 1 ? " comment" : " comments") : "", body ? "the summary in the box" : "", pr.pendingReviewId ? "your pending review on GitHub" : ""].filter(Boolean);
-    this.ask(EVENTS[event] + " on " + pr.repo + "#" + pr.number + (parts.length ? " with " + parts.join(", ") : "") + "?", async () => {
-      const result = await this.github.submitReview(pr, event, body, this.drafts.slice(), (draft) => this.dropDraft(draft.id));
+    this.ask(EVENTS[event] + " on " + pr.repo + "#" + pr.number + (parts.length ? " with " + parts.join(", ") : "") + "?", EVENTS[event], async () => {
+      const result = await this.github.submitReview(pr, event, body, this.drafts.slice(), (draft) => this.dropDraft(draft.id, key));
       if (result.ok && body) this.input.set_value("");
       return result;
     }, cx);
@@ -428,6 +496,7 @@ export default class PullRequest extends View {
   }
 
   key(event, cx) {
+    this.touch(cx);
     if (event.key === "escape") {
       if (this.typing) this.focus.focus(); else this.select(null, cx);
       return cx.stop_propagation();
@@ -444,6 +513,9 @@ export default class PullRequest extends View {
 
   // ---- Drawing ----------------------------------------------------------------
 
+  // A pane with little height (half of the window): the fixed parts take less room.
+  short() { return (this.height ?? 800) < 600; }
+
   chip(t, [label, color]) {
     return div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t[color] + "26").text_size(10.5).font_semibold().text_color(t[color]).child(label);
   }
@@ -455,7 +527,7 @@ export default class PullRequest extends View {
       .border_color(primary && !pale ? t.solid : t.input).bg(primary && !pale ? t.solid : t.raised).text_color(pale ? t.dim : primary ? t.solid_foreground : t.foreground)
       .when(!off, (el) => el.cursor_pointer().hover((s) => s.opacity(0.85)))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { if (!off) action(cx); })
+      .on_click((_e, cx) => { this.touch(cx); if (!off) action(cx); })
       .child(label);
   }
 
@@ -479,7 +551,7 @@ export default class PullRequest extends View {
     const pr = this.pr;
     const tab = (id, label) => div().id("pr-tab-" + id).flex_none().h(22).px(8).flex().items_center().rounded(5).text_size(12).cursor_pointer()
       .when(this.view === id, (el) => el.bg(t.selected).font_medium()).hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => { this.view = id; cx.notify(); }).child(label);
+      .on_click((_e, cx) => { this.touch(cx); this.view = id; cx.notify(); }).child(label);
     return h_flex().flex_none().h(32).px(10).gap(4).items_center().border_b(1).border_color(t.border)
       .child(tab("conversation", "Conversation " + (this.entries.length + 1)))
       .child(tab("files", "Files " + pr.changedFiles))
@@ -499,7 +571,8 @@ export default class PullRequest extends View {
 
   markdown(key, text) {
     return TextView.markdown("pr-md-" + key, text || "*(empty)*").selectable(true).on_selection_change((picked, cx) => {
-      if (picked) this.picked = picked.text; else this.picked = null;
+      this.touch(cx);
+      this.picked = picked ? picked.text : null;
       cx.notify();
     });
   }
@@ -512,7 +585,7 @@ export default class PullRequest extends View {
         .child(div().flex_none().max_w(260).truncate().font_semibold().text_size(12).child(title))
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(meta))
         .children(chips.map((chip) => this.chip(t, chip))))
-      .child(div().px(10).py(8).text_size(12.5).child(body));
+      .when(Boolean(body), (el) => el.child(div().px(10).py(8).text_size(12.5).child(body)));
   }
 
   threadChips(thread) {
@@ -528,11 +601,11 @@ export default class PullRequest extends View {
     const shown = this.entries.slice(-MAX_CARDS), hidden = this.entries.length - shown.length;
     const cards = shown.map((entry) => {
       if (entry.kind === "comment") return this.card(t, entry.key, "@" + entry.comment.author, "commented · " + when(entry.at), [], this.markdown(entry.key, entry.comment.body));
-      if (entry.kind === "review") return this.card(t, entry.key, "@" + entry.review.author, (REVIEW[entry.review.state] ?? "reviewed") + " · " + when(entry.at), [], this.markdown(entry.key, entry.review.body));
+      if (entry.kind === "review") return this.card(t, entry.key, "@" + entry.review.author, (REVIEW[entry.review.state] ?? "reviewed") + " · " + when(entry.at), [], entry.review.body ? this.markdown(entry.key, entry.review.body) : null);
       const thread = entry.thread;
       return this.card(t, entry.key, thread.path + (thread.line == null ? "" : ":" + thread.line), thread.comments.length + (thread.comments.length === 1 ? " comment" : " comments"), this.threadChips(thread), this.markdown(entry.key, this.threadText(thread)));
     });
-    return div().flex_1().min_h(0).relative()
+    return div().flex_1().min_h(60).relative()
       .child(v_flex().id("pr-conversation").absolute().inset_0().overflow_y_scroll().p(10).gap(8)
         .child(this.card(t, "body", "@" + pr.author, "opened this pull request", [], this.markdown("body", pr.body)))
         .when(hidden > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(hidden + " older entries are on GitHub only.")))
@@ -570,7 +643,7 @@ export default class PullRequest extends View {
       .child(div().w(gutter).flex_none().text_right().text_color(t.dim).child(item.old === undefined ? "" : String(item.old)))
       .child(div().w(gutter).flex_none().text_right().text_color(t.dim).child(item.new === undefined ? "" : String(item.new)))
       .child(div().w(8).flex_none().text_color(t.dim).child(item.kind === "add" ? "+" : item.kind === "del" ? "−" : ""))
-      .child(div().flex_1().min_w(0).child(untab(text) || " "));
+      .child(div().flex_1().min_w(0).child(printable(text) || " "));
   }
 
   files(t) {
@@ -581,14 +654,15 @@ export default class PullRequest extends View {
       .on_click((_e, cx) => this.goTo(this.layout.fileAt[file.index], cx))
       .child(div().flex_none().w(10).text_color(file.status === "A" ? t.ansi2 : file.status === "D" ? t.ansi1 : t.blocked).child(file.status))
       .child(div().min_w(0).truncate().child(file.path));
-    const strip = Math.min(this.diff.files.length, 5) * 22 + 8;
-    return v_flex().flex_1().min_h(0)
+    const strip = Math.min(this.diff.files.length, this.short() ? 2 : 5) * 22 + 8;
+    return v_flex().flex_1().min_h(60)
       .when(this.diff.files.length > 1, (el) => el.child(div().flex_none().h(strip).relative().border_b(1).border_color(t.border)
         .child(v_flex().id("pr-files").absolute().inset_0().overflow_y_scroll().p(4).children(this.diff.files.map(jump)))
         .child(Scrollbar.vertical("pr-files").absolute().inset_0())))
       .when(Boolean(this.diffMessage), (el) => el.child(div().flex_none().px(10).py(6).text_size(11.5).text_color(t.blocked).child("GitHub gave no diff: " + firstLine(this.diffMessage))))
       .when(this.diff.truncated, (el) => el.child(div().flex_none().px(10).py(4).text_size(11).text_color(t.blocked).child("The diff is long: this shows its first " + this.diff.rows.length + " lines.")))
       .when(!items.length && !this.diffMessage, (el) => el.child(div().p(16).text_color(t.dim).child("This pull request changes no files.")))
+      .when(this.layout.unplaced.length > 0, (el) => el.child(this.lost(t)))
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
         .child(div().id("pr-diff-x").size_full().overflow_x_scrollbar()
           .child(div().w_full().min_w(width).h_full().child(
@@ -596,6 +670,18 @@ export default class PullRequest extends View {
               (range) => items.slice(range.start, range.end).map((item, offset) => this.item(item, range.start + offset, t, size, picked)))
               .track_scroll(this.scroll).on_item_click((key, cx) => this.clickItem(key, cx)).size_full())))
         .child(Scrollbar.vertical("pr-diff").viewport_from_layout().absolute().inset_0()));
+  }
+
+  // Drafts with no place in the diff now: each one can be opened, read, sent to the agent and deleted.
+  lost(t) {
+    const drafts = this.layout.unplaced;
+    return v_flex().flex_none().px(10).py(6).gap(2).border_b(1).border_color(t.border).bg(t.blocked + "18").text_size(11.5)
+      .child(div().text_color(t.blocked).child("The code changed under " + (drafts.length === 1 ? "this draft comment" : "these draft comments") + ". Click one to read it or delete it."))
+      .children(drafts.slice(0, 8).map((draft) => div().id("pr-lost-" + draft.id).h(20).flex().items_center().min_w(0).truncate().rounded(4).cursor_pointer().hover((s) => s.bg(t.hover))
+        .when(this.sel?.kind === "draft" && this.sel.id === draft.id, (el) => el.bg(t.selected))
+        .on_click((_e, cx) => this.select({ kind: "draft", id: draft.id }, cx))
+        .child(draft.path + " " + targetLabel(draft) + ": " + firstLine(draft.body))))
+      .when(drafts.length > 8, (el) => el.child(div().text_color(t.dim).child((drafts.length - 8) + " more. Delete some to see them.")));
   }
 
   composer(t, placeholder) {
@@ -622,7 +708,7 @@ export default class PullRequest extends View {
     if (sel?.kind === "thread") {
       const thread = this.thread(sel.id);
       return box.child(title(thread.path + (thread.line == null ? "" : ":" + thread.line) + (thread.resolved ? " · resolved" : "") + (thread.outdated ? " · outdated" : "")))
-        .child(div().flex_none().h(Math.min(220, 60 + thread.comments.length * 70)).relative()
+        .child(div().flex_none().h(Math.max(48, Math.min(220, 60 + thread.comments.length * 70, (this.height ?? 800) * (this.short() ? 0.15 : 0.22)))).relative()
           .child(div().id("pr-thread").absolute().inset_0().overflow_y_scroll().pr(8).text_size(12.5).child(this.markdown("panel-" + thread.id, this.threadText(thread))))
           .child(Scrollbar.vertical("pr-thread").absolute().inset_0()))
         .child(this.composer(t, "A reply to this thread."))
@@ -648,7 +734,7 @@ export default class PullRequest extends View {
     const pr = this.pr, base = h_flex().flex_none().min_h(38).px(8).py(6).gap(6).items_center().border_t(1).border_color(t.border).text_size(12);
     if (this.busy) return base.child(div().flex_none().text_color(t.dim).frames(SPIN, 90)).child(div().min_w(0).truncate().text_color(t.muted).child(this.busy + "…"));
     if (this.confirm) return base.bg(t.blocked + "18")
-      .child(div().flex_1().min_w(0).child(this.confirm.label))
+      .child(div().flex_1().min_w(0).child(this.confirm.question))
       .child(this.button(t, "pr-confirm", "Confirm", (cx) => this.runConfirmed(cx), { primary: true }))
       .child(this.button(t, "pr-cancel", "Cancel", (cx) => { this.confirm = null; cx.notify(); }));
     const count = this.drafts.length;
@@ -663,6 +749,14 @@ export default class PullRequest extends View {
     const t = theme(), ready = this.phase === "ready" || (this.phase === "loading" && this.pr);
     return v_flex().id("pr-root").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.focus).on_key_down((event, cx) => this.key(event, cx))
+      // The height in the px of the layout: a short pane gives the open thread less room.
+      .on_size_change((size, cx) => {
+        const height = size.height / (settings().zoom ?? 1);
+        if (height === this.height) return;
+        this.height = height;
+        this.input.set_rows(this.short() ? 2 : 3);
+        cx.notify();
+      })
       .child(this.header(t))
       .when(!ready, (el) => el.child(this.emptyScreen(t)))
       .when(Boolean(ready), (el) => el.child(this.tabs(t)).child(this.view === "files" ? this.files(t) : this.conversation(t)).child(this.panel(t))

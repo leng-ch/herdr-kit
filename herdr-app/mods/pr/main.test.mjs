@@ -60,7 +60,7 @@ async function open(state, extra) {
   const files = await ui.click("pr-tab-files");
   for (const text of ["a.txt", "@bob: Why T1?", "resolved", "outdated", "TWO", "@@ -10,2 +10,3 @@"]) assert.ok(files.includes(text), text);
   assert.equal(files.includes("Why T4?"), false, "a thread on a file outside the diff is in the conversation only");
-  assert.equal(view.layout.items.length, 13 + 3);
+  assert.deepEqual([ui.has("pr-send"), ui.has("pr-clear"), ui.has("pr-comment")], [false, false, true], "with nothing selected there is nothing to send");
 }
 { // Every reason for no pull request has a screen, and Refresh reads again.
   const cases = [
@@ -155,7 +155,7 @@ async function open(state, extra) {
   ui.type("  Keep the old name.  ");
   let text = await ui.click("pr-draft");
   assert.equal(view.drafts.length, 1);
-  assert.deepEqual({ ...view.drafts[0], id: 0 }, { id: 0, path: "a.txt", side: "RIGHT", line: 3, startSide: "LEFT", startLine: 2, body: "Keep the old name." });
+  assert.deepEqual({ ...view.drafts[0], id: 0 }, { id: 0, path: "a.txt", side: "RIGHT", line: 3, startSide: "LEFT", startLine: 2, text: "three", body: "Keep the old name." });
   assert.ok(text.includes("Draft: Keep the old name.") && text.includes("Draft on a.txt old L2-L3") && text.includes("1 draft comment"));
   assert.equal(view.input.value(), "");
   assert.equal(JSON.parse(world.storage.get("drafts:github.com/o/r#7")).length, 1);
@@ -202,8 +202,8 @@ async function open(state, extra) {
   assert.deepEqual(github.mutations[3], { name: "submitPullRequestReview", review: "NEW", event: "APPROVE", body: "Overall fine." });
   assert.equal(view.drafts.length, 0);
   assert.equal(view.input.value(), "");
-  assert.ok(text.includes("Done: Approve on o/r#7"));
-  assert.equal(world.calls.filter((call) => call.args[1] === "diff").length, 2, "the pull request is read again after a write");
+  assert.ok(text.includes("Done: Approve"));
+  assert.equal(world.calls.filter((call) => call.args.join(" ").includes("query=query(")).length, 2, "the pull request is read again after a write");
 }
 { // A review that fails in the middle keeps what GitHub did not take, and the next try sends only that.
   const { ui, view, github } = await open();
@@ -334,7 +334,7 @@ async function open(state, extra) {
 }
 { // The timer: a new branch in the terminal, a stale screen, and when it must wait.
   const { ui, view, github } = await open();
-  const reads = () => world.calls.filter((call) => call.args[1] === "diff").length;
+  const reads = () => world.calls.filter((call) => call.args.join(" ").includes("query=query(")).length;
   await ui.tick();
   assert.equal(reads(), 1, "a fresh screen is not read again");
   view.loadedAt -= 121000;
@@ -370,5 +370,159 @@ async function open(state, extra) {
   assert.ok((await long.ui.click("pr-tab-files")).includes("x".repeat(2000) + "…"));
   const many = await open({ answer: answer({ comments: page(Array.from({ length: 150 }, (_, index) => ({ id: "C" + index, author: { login: "bob" }, body: "n" + index, createdAt: "2026-01-01T00:00:" + String(index % 60).padStart(2, "0") + "Z" }))) }) });
   assert.ok(many.ui.draw().includes("older entries are on GitHub only."));
+}
+{ // gh is called no more than needed: the lookup and the diff are kept while nothing says they changed.
+  const { ui, view, github } = await open();
+  const count = () => { const names = world.calls.map((call) => (call.args[0] === "api" ? "query" : call.args[1])); world.calls.length = 0; return names.sort().join(" "); };
+  assert.equal(count(), "diff query view", "open");
+  view.loadedAt -= 121000;
+  await ui.tick();
+  assert.equal(count(), "query", "a stale screen asks for the pull request only");
+  ui.type("x"); await ui.click("pr-comment"); await ui.click("pr-confirm");
+  assert.equal(count(), "query query", "a comment: the write, then the pull request");
+  github.answer = answer({ headRefOid: "def" }); github.diff = DIFF.replace("+TWO", "+2");
+  view.loadedAt -= 121000;
+  assert.ok((await ui.click("pr-tab-files"), await ui.tick()).includes("2"));
+  assert.equal(count(), "diff query", "a new commit: the diff too");
+  await ui.click("pr-refresh");
+  assert.equal(count(), "diff query view", "Refresh reads everything");
+  world.focused = { tab: "other", pane: "p9", terminal: null };
+  view.loadedAt -= 121000;
+  await ui.tick();
+  assert.equal(count(), "", "a pane in a tab that is not shown does not ask");
+}
+{ // A load that is asked for while another one runs is not lost: what GitHub has after it shows.
+  const { ui, view, github } = await open();
+  let release, released = false;
+  const gate = new Promise((resolve) => { release = () => { released = true; resolve(); }; });
+  const plain = world.gh;
+  // The first query gets what GitHub had when it was asked, and gets it late.
+  world.gh = async (args, options) => {
+    if (released || !args.join(" ").includes("query=query(")) return plain(args, options);
+    const asked = await plain(args, options);
+    await gate;
+    return asked;
+  };
+  ui.draw(); world.clicks.get("pr-refresh")({}, cx);          // A load starts and waits for GitHub.
+  await new Promise((resolve) => setTimeout(resolve));
+  github.answer = answer({ title: "Newest" });                   // GitHub changes, and a load is asked for (as after a write).
+  assert.equal(ui.has("pr-refresh"), true);
+  for (const waiter of world.waiters.splice(0)) waiter("refresh");
+  await new Promise((resolve) => setTimeout(resolve));
+  assert.equal(view.again, "fresh");
+  release();
+  await settle();
+  assert.ok(ui.draw().includes("#7 Newest"), "the load that was asked for during the first one ran after it");
+  assert.equal(view.loading, false);
+  assert.equal(view.again, null);
+}
+{ // Two pr panes in one tab: a command acts in the one that has the focus, and drafts are shared.
+  world.storage = new Map();
+  reset(beside({ panes: [...beside().panes, { pane: "p3", terminal: null, mod: "pr", tab: "tab" }] }));
+  gh();
+  const first = mount(PullRequest);
+  world.focused = { tab: "tab", pane: "p3", terminal: null };
+  const second = mount(PullRequest);
+  await settle();
+  await second.command("files");
+  assert.deepEqual([first.view.view, second.view.view], ["conversation", "files"]);
+  world.focused = { tab: "tab", pane: "p1", terminal: "t1" };
+  await second.command("conversation");
+  assert.deepEqual([first.view.view, second.view.view], ["conversation", "conversation"], "with the focus in the terminal, the pane that was used last still acts");
+  await first.click("pr-tab-files");
+  await first.command("conversation");
+  assert.deepEqual([first.view.view, second.view.view], ["conversation", "conversation"], "a click in a pane makes it the one that acts");
+  await first.command("files"); await second.click("pr-tab-files");
+  assert.deepEqual([first.view.view, second.view.view], ["files", "files"]);
+  await first.item("r4"); first.type("From the first."); await first.click("pr-draft");
+  await second.item("r12"); second.type("From the second."); await second.click("pr-draft");
+  assert.deepEqual(JSON.parse(world.storage.get("drafts:github.com/o/r#7")).map((draft) => draft.body), ["From the first.", "From the second."]);
+  await first.click("pr-refresh");
+  assert.equal(first.view.drafts.length, 2, "the other pane's draft shows after a refresh");
+  world.panes = world.panes.filter((pane) => pane.pane !== "p3"); // One pane again: commands work with the focus in the terminal.
+  await first.command("conversation");
+  assert.equal(first.view.view, "conversation");
+}
+{ // A review that ends after the pane went to another pull request: its drafts go from their own pull request.
+  const { ui, view, github } = await open();
+  await ui.click("pr-tab-files"); await ui.item("r4"); ui.type("For seven."); await ui.click("pr-draft");
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const plain = world.gh;
+  world.gh = async (args, options) => { if (args.join(" ").includes("addPullRequestReviewThread(")) await gate; return plain(args, options); };
+  await ui.click("pr-submit");
+  ui.draw(); world.clicks.get("pr-confirm")({}, cx);            // The review waits for GitHub at its first draft.
+  await new Promise((resolve) => setTimeout(resolve));
+  world.panes[0].branch = "other";
+  github.view = { stdout: '{"number":8,"url":"https://github.com/o/r/pull/8"}' }; github.answer = answer({ number: 8, title: "Other" });
+  ui.draw(); world.clicks.get("pr-refresh")({}, cx);            // Meanwhile the pane goes to pull request 8.
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(view.pr.number, 8);
+  release();
+  await settle();
+  assert.equal(world.storage.has("drafts:github.com/o/r#7"), false, "the draft that GitHub took is not kept for a second post");
+  assert.equal(github.mutations.filter((mutation) => mutation.name === "addPullRequestReviewThread").length, 1);
+}
+{ // A draft whose code changed: it is shown apart, it blocks the review, and it can be deleted.
+  const { ui, view, github } = await open();
+  await ui.click("pr-tab-files"); await ui.item("r4"); ui.type("About TWO."); await ui.click("pr-draft");
+  github.answer = answer({ headRefOid: "def" }); github.diff = DIFF.replace("+TWO", "+something else entirely");
+  let text = await ui.click("pr-refresh");
+  assert.ok(text.includes("The code changed under this draft comment.") && text.includes("a.txt L2: About TWO."));
+  assert.equal(view.layout.items.some((item) => item.kind === "draft"), false, "the draft is not shown on code it was not written for");
+  assert.ok((await ui.click("pr-submit")).includes("1 draft comment does not match the diff now. Delete it first."));
+  assert.equal(view.confirm, null);
+  text = await ui.click("pr-lost-" + view.drafts[0].id);
+  assert.ok(text.includes("Draft on a.txt L2") && text.includes("About TWO."));
+  await ui.click("pr-draft-drop");
+  assert.equal(view.drafts.length, 0);
+  assert.equal(ui.draw().includes("The code changed under"), false);
+  assert.equal(github.mutations.length, 0);
+}
+{ // "Confirm" is for the text that the question showed; a thing that is gone takes its question with it.
+  const { ui, view, github } = await open();
+  ui.type("Helo");
+  assert.ok((await ui.click("pr-comment")).includes("“Helo”"));
+  ui.type("Hello, fixed.");
+  assert.equal(view.confirm, null);
+  assert.ok(ui.draw().includes("The text changed. Press the button again."));
+  assert.equal(ui.has("pr-confirm"), false);
+  assert.equal(view.input.value(), "Hello, fixed.");
+  await ui.click("pr-tab-files"); await ui.item("tT1"); ui.type("Because."); await ui.click("pr-reply");
+  ui.draw();
+  const stale = { reply: world.clicks.get("pr-reply"), resolve: world.clicks.get("pr-resolve"), confirm: world.clicks.get("pr-confirm") };
+  github.answer = answer({ reviewThreads: page([]) });
+  await ui.command("refresh");
+  assert.deepEqual([view.sel, view.confirm], [null, null]);
+  stale.reply({}, cx); stale.resolve({}, cx); stale.confirm({}, cx); // Presses on buttons of a frame from before.
+  await ui.item("r4"); ui.draw();
+  const draft = world.clicks.get("pr-draft");
+  await ui.click("pr-clear");
+  draft({}, cx);
+  await settle();
+  assert.equal(github.mutations.length, 0);
+  assert.equal(view.drafts.length, 0);
+}
+{ // Code with a control character shows as a dot, and a thread with no comment does not break the list.
+  const { ui } = await open({ diff: "diff --git a/e b/e\n--- a/e\n+++ b/e\n@@ -0,0 +1 @@\n+a" + String.fromCharCode(27) + "[31mb\n",
+    answer: answer({ reviewThreads: page([thread("T1", "e", 1, { comments: page([]) }), thread("T2", "e", 1)]) }) });
+  const text = await ui.click("pr-tab-files");
+  assert.ok(text.includes("a·[31mb") && text.includes("Why T2?"));
+}
+{ // The mod loads again while its tab is not shown: the pane does not take the terminal of another tab.
+  world.storage = new Map();
+  const far = { pane: "p8", terminal: "t8", tab: "far", cwd: "/elsewhere", branch: "main", status: "idle" };
+  reset(beside({ panes: [...beside().panes, far], focused: { tab: "far", pane: "p8", terminal: "t8" } }));
+  gh();
+  const one = mount(PullRequest); await settle();
+  assert.deepEqual([one.view.tab, one.view.terminal, world.calls[0].options.cwd], ["tab", "t1", "/repo"], "one tab has a pr pane: that is the tab");
+  reset(beside({ panes: [...beside().panes, far, { pane: "p9", terminal: null, mod: "pr", tab: "third" }, { pane: "p10", terminal: "t10", tab: "third", cwd: "/third", branch: "x", status: null }], focused: { tab: "far", pane: "p8", terminal: "t8" } }));
+  gh();
+  const two = mount(PullRequest); await settle();
+  assert.ok(two.draw().includes("No terminal in this tab."), "two tabs have a pr pane: the pane does not guess");
+  assert.equal(world.calls.length, 0);
+  world.focused = { tab: "third", pane: "p9", terminal: null }; // The person comes to the pane and presses Refresh.
+  await two.click("pr-refresh");
+  assert.deepEqual([two.view.tab, two.view.terminal, world.calls[0].options.cwd, two.view.phase], ["third", "t10", "/third", "ready"]);
 }
 console.log("main: ok");

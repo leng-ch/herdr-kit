@@ -1,6 +1,6 @@
 // Run: node ~/.config/herdr-app/mods/pr/github.test.mjs
 import assert from "node:assert/strict";
-import { createGithub, normalize, parseUrl, failure } from "./github.js";
+import { createGithub, normalize, parseUrl, failure, diffKey } from "./github.js";
 
 // A gh that answers from a list and keeps what it was asked.
 function fake(answers) {
@@ -24,8 +24,9 @@ const raw = (extra = {}) => ({
     reviewDecision: null, additions: 1, deletions: 2, changedFiles: 1, viewerDidAuthor: true, commits: { nodes: [] }, pending: { nodes: [] },
     comments: page([{ id: "C1", author: { login: "bob" }, body: "hi", createdAt: "2026-01-01" }]),
     reviews: page([{ id: "V1", author: { login: "bob" }, state: "PENDING", body: "", submittedAt: null }, { id: "V2", author: null, state: "APPROVED", body: null, submittedAt: "2026-01-02" }]),
-    reviewThreads: page([{ id: "T1", isResolved: false, isOutdated: true, path: "a", line: null, startLine: null, diffSide: "LEFT", originalLine: 4, viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true,
-      comments: page([{ id: "RC1", author: { login: "bob" }, body: "x", createdAt: "2026-01-03", state: "PENDING" }]) }]),
+    reviewThreads: page([{ id: "T1", isResolved: false, isOutdated: true, path: "a", line: null, diffSide: "LEFT", viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true,
+      comments: page([{ id: "RC1", author: { login: "bob" }, body: "x", createdAt: "2026-01-03", state: "PENDING" }]) },
+      { id: "T0", isResolved: false, isOutdated: false, path: "a", line: 1, diffSide: "RIGHT", viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true, comments: page([]) }]),
     ...extra,
   } },
 });
@@ -39,7 +40,8 @@ const raw = (extra = {}) => ({
   assert.equal(pr.checks, null);
   assert.equal(pr.pendingReviewId, null);
   assert.deepEqual(pr.reviews, [{ id: "V2", author: "ghost", state: "APPROVED", body: "", at: "2026-01-02" }], "a pending review is not in the conversation");
-  assert.deepEqual(pr.threads[0], { id: "T1", path: "a", line: null, side: "LEFT", originalLine: 4, resolved: false, outdated: true, canResolve: true, canUnresolve: false, canReply: true, comments: [{ id: "RC1", author: "bob", body: "x", at: "2026-01-03", pending: true }] });
+  assert.equal(pr.threads.length, 1, "a thread with no comment is left out");
+  assert.deepEqual(pr.threads[0], { id: "T1", path: "a", line: null, side: "LEFT", resolved: false, outdated: true, canResolve: true, canUnresolve: false, canReply: true, comments: [{ id: "RC1", author: "bob", body: "x", at: "2026-01-03", pending: true }] });
   assert.equal(pr.more, false);
   assert.equal(normalize(raw({ comments: { pageInfo: { hasNextPage: true }, nodes: [] } }), where).more, true);
   assert.equal(normalize(raw({ state: "MERGED", isDraft: false, pending: { nodes: [{ id: "V9" }] }, commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] } }), where).checks, "FAILURE");
@@ -77,7 +79,18 @@ const raw = (extra = {}) => ({
   assert.equal(loaded.diff, "diff --git a/a b/a\n");
   assert.equal(field(ok.calls[0], "owner"), "o");
   assert.equal(field(ok.calls[0], "number"), "7");
-  assert.deepEqual(ok.calls[1].args, ["pr", "diff", "7", "-R", "o/r"]);
+  assert.deepEqual(ok.calls[1].args, ["pr", "diff", "7", "-R", "o/r", "--allow-escape-sequences"], "code with an escape character still has a diff");
+  const old = fake([data(raw()), { code: 1, stderr: "unknown flag: --allow-escape-sequences" }, { stdout: "diff --git a/b b/b\n" }]); // A gh from before the flag.
+  assert.equal((await old.github.load(where)).diff, "diff --git a/b b/b\n");
+  assert.deepEqual(old.calls[2].args, ["pr", "diff", "7", "-R", "o/r"]);
+  // The diff is not downloaded again while the head commit and the base are the same.
+  const key = diffKey(loaded.pr);
+  assert.equal(key, "abc\nmain");
+  const same = fake([data(raw())]);
+  assert.deepEqual([(await same.github.load(where, {}, { key, diff: "kept" })).diff, same.calls.length], ["kept", 1]);
+  const moved = fake([data(raw({ headRefOid: "def" })), { stdout: "new" }]);
+  assert.deepEqual([(await moved.github.load(where, {}, { key, diff: "kept" })).diff, moved.calls.length], ["new", 2]);
+  assert.equal((await fake([{ code: 1, stderr: "gh: boom" }]).github.load(where, {}, { key, diff: "kept" })).ok, false);
   const refused = await fake([data(raw()), { code: 1, stderr: "could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)" }]).github.load(where);
   assert.equal(refused.ok, true);
   assert.equal(refused.diff, null);
@@ -94,6 +107,9 @@ const raw = (extra = {}) => ({
   const pr = normalize(raw(), where);
   await github.comment(pr, "@/etc/passwd");
   assert.equal(calls[0].args[calls[0].args.indexOf("body=@/etc/passwd") - 1], "-f");
+  const nul = fake([data({})]); // gh cannot pass a NUL: no control character goes out but newline and tab.
+  await nul.github.comment(pr, "a" + String.fromCharCode(0) + "b" + String.fromCharCode(27) + "[0m\n\tc");
+  assert.equal(field(nul.calls[0], "body"), "ab[0m\n\tc");
   await github.reply(pr, pr.threads[0], "true");
   assert.equal(field(calls[1], "thread"), "T1");
   await github.setResolved(pr, pr.threads[0], true);
@@ -132,9 +148,9 @@ const raw = (extra = {}) => ({
   const broken = fake([made, data({}), { code: 1, stdout: '{"errors":[{"message":"line must be part of the diff"}]}' }]); // The second draft fails.
   const kept = [];
   const result = await broken.github.submitReview(pr, "COMMENT", "", drafts, (draft) => kept.push(draft.id));
-  assert.deepEqual(result, { ok: false, reason: "error", message: "line must be part of the diff", review: "NEW" });
+  assert.deepEqual(result, { ok: false, reason: "error", message: "line must be part of the diff" });
   assert.deepEqual(kept, [1], "only the draft that GitHub took is reported");
   assert.equal(broken.calls.length, 3, "no submit after a failure");
-  assert.equal((await fake([{ code: 1, stderr: "gh: boom" }]).github.submitReview(pr, "COMMENT", "", drafts)).review, undefined);
+  assert.equal((await fake([{ code: 1, stderr: "gh: boom" }]).github.submitReview(pr, "COMMENT", "", drafts)).message, "boom");
 }
 console.log("github: ok");

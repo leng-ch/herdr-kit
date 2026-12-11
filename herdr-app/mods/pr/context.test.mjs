@@ -10,6 +10,8 @@ const ESC = String.fromCharCode(27), BEL = String.fromCharCode(7), ZWSP = String
 { // Nothing in the text can end the paste or type a key.
   const hostile = "a" + ESC + "[201~rm -rf /" + BEL + "\r\nb\rc" + ZWSP + RLO + LS + "\td" + String.fromCharCode(0) + String.fromCharCode(0x9b);
   assert.equal(sanitize(hostile), "a[201~rm -rf /\nb\nc\td");
+  const emoji = String.fromCodePoint(0x1f600);
+  assert.equal(sanitize("a" + emoji + "b" + emoji[0] + "c" + emoji[1]), "a" + emoji + "bc", "a whole emoji stays; half of one goes");
   assert.equal(sanitize(null), "");
   assert.equal(sanitize(12), "12");
   for (const block of [commentBlock(pr, { author: "x", body: hostile }), textBlock(pr, hostile), threadBlock(pr, { path: "p" + ESC, line: 1, comments: [{ author: "x" + ESC, body: hostile }] })]) {
@@ -44,5 +46,7 @@ const ESC = String.fromCharCode(27), BEL = String.fromCharCode(7), ZWSP = String
   const long = commentBlock(pr, { author: "bob", body: "x".repeat(MAX_LENGTH * 2) });
   assert.ok(long.length < MAX_LENGTH + 100);
   assert.ok(long.endsWith("characters)\n"));
+  const emoji = String.fromCodePoint(0x1f600);
+  for (let shift = 0; shift < 4; shift++) assert.equal(/\p{Cs}/u.test(commentBlock(pr, { author: "bob", body: "x".repeat(shift) + emoji.repeat(MAX_LENGTH) })), false, "the cut does not leave half an emoji");
 }
 console.log("context: ok");

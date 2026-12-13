@@ -3,7 +3,7 @@
 // (`herdr-app ls`) and `hc ls`, and measures its cost on a large window.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { sessionsBySpace, address } from "./sessions.js";
+import { sessionsBySpace, sessionName, address } from "./sessions.js";
 
 const ids = (map, space) => map.get(space).map((s) => s.terminal);
 
@@ -31,6 +31,24 @@ const ids = (map, space) => map.get(space).map((s) => s.terminal);
   assert.equal([...got.values()].flat().some((s) => s.terminal === "t9"), false, "a pane of an unknown tab belongs to no space");
   assert.equal(address("t1c"), "hc-t1c");
   console.log("ok  fixed cases");
+}
+
+// 1b. The name a session row shows.
+{
+  const claude = { name: "Claude Code", key: "claude", agent: true };
+  const named = sessionsBySpace([{ id: "a", tabs: [{ id: "a1", name: "1" }] }],
+    [{ pane: "p1", terminal: "t1", tab: "a1", name: null }, { pane: "p2", terminal: "t2", tab: "a1", name: "my pane" }],
+    new Map([["t1", "builder-a"], ["t2", "hc-name"]])).get("a");
+  assert.equal(named[0].name, "builder-a", "the hc terminal name fills in when the pane has none");
+  assert.equal(named[1].name, "my pane", "a pane name wins over the hc terminal name");
+  assert.equal(sessionName({ name: "builder-a", title: "✳ Next steps", program: claude }), "builder-a");
+  assert.equal(sessionName({ name: null, title: "✳ Next steps", program: claude }), "Next steps", "the status glyph goes");
+  assert.equal(sessionName({ name: null, title: "⠋ [web] login", program: claude }), "[web] login");
+  assert.equal(sessionName({ name: null, title: "✳ Claude Code", program: claude }), "Claude Code");
+  assert.equal(sessionName({ name: null, title: "~/Downloads/aikan", program: claude }), "Claude Code", "a folder path is not a title");
+  assert.equal(sessionName({ name: null, title: "me@mac: ~", program: { name: "zsh", shell: true } }), "zsh");
+  assert.equal(sessionName({ name: null, title: "", program: null }), "shell");
+  console.log("ok  session names");
 }
 
 // 2. The live window: every terminal appears once, under the space that holds it.

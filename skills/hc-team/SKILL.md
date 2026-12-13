@@ -54,6 +54,17 @@ hc run --bg --name eng-login --cwd /abs/repo engineer "Read /abs/repo/plans/logi
   it. When the user asked for agents side by side, give each child a pane:
   `herdr-app do terminal.keep --terminal <t> --place right`, then `--place down`
   for the next one.
+  `--place right` splits the focused pane, which can be in another space.
+  So focus your own pane first, keep the child, then focus the user's pane again.
+  `keep` fails until the app sees the new terminal, and it focuses the new
+  pane later, so wait for each:
+  ```sh
+  back=$(herdr-app status | jq -r .focused_pane)
+  herdr-app do pane.focus --terminal "$HC_TERMINAL_ID"
+  for i in $(seq 50); do p=$(herdr-app do terminal.keep --terminal <t> --place right 2>/dev/null | jq -r '.pane // empty'); [ -n "$p" ] && break; sleep 0.1; done
+  for i in $(seq 50); do [ "$(herdr-app status | jq -r .focused_pane)" = "$p" ] && break; sleep 0.1; done
+  herdr-app do pane.focus --pane "$back"
+  ```
 
 ## 4. Wait and read
 

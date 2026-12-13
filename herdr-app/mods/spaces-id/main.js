@@ -5,8 +5,8 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Popup } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, settings, home } from "herdr";
-import { sessionsBySpace, address } from "./sessions.js";
+import { spaces, machines, panes, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, settings, home } from "herdr";
+import { sessionsBySpace, sessionName, address } from "./sessions.js";
 import { pullBase } from "./pull.js";
 import { newHover, enterRow, leaveRow, enterCard, leaveCard, openDue, closeDue, press } from "./hover.js";
 
@@ -334,7 +334,7 @@ export default class Spaces extends View {
   // Spaces in order, each worktree space moved under its main checkout's.
   ordered() {
     const sp = spaces(), ps = panes();
-    this.sessions = sessionsBySpace(sp, ps);
+    this.sessions = sessionsBySpace(sp, ps, new Map(terminals().filter((x) => x.name).map((x) => [x.address, x.name])));
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));
@@ -493,7 +493,7 @@ export default class Spaces extends View {
   }
 
   sessionLine(s, tree, t) {
-    const name = ((s.program?.agent || s.program?.shell) && s.program.name) || s.title || s.program?.name || "shell";
+    const name = sessionName(s);
     const pic = icon(s.program, 12, t.dim);
     return h_flex()
       .h(SESSION_H)

@@ -42,6 +42,17 @@ herdr-app commands    # each command with its arguments
 - To close a pane, tab or space ends its terminals. Close only what you
   created, or what the user named.
 - Do not stop, signal or restart the app or the core.
-- To show a child that you started with `hc run`:
-  `herdr-app do terminal.keep --terminal <t> --place right` (or `down`).
+- To show a child that you started with `hc run`, give it a pane with
+  `terminal.keep`, `--place right` or `down`.
+  `--place right` splits the focused pane, which can be in another space.
+  So focus your own pane first, keep the child, then focus the user's pane again.
+  `keep` fails until the app sees the new terminal, and it focuses the new
+  pane later, so wait for each:
+  ```sh
+  back=$(herdr-app status | jq -r .focused_pane)
+  herdr-app do pane.focus --terminal "$HC_TERMINAL_ID"
+  for i in $(seq 50); do p=$(herdr-app do terminal.keep --terminal <t> --place right 2>/dev/null | jq -r '.pane // empty'); [ -n "$p" ] && break; sleep 0.1; done
+  for i in $(seq 50); do [ "$(herdr-app status | jq -r .focused_pane)" = "$p" ] && break; sleep 0.1; done
+  herdr-app do pane.focus --pane "$back"
+  ```
 - To check a visual result: `herdr-app shot <file.png>`, then look at the picture.

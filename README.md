@@ -98,11 +98,15 @@ Press `cmd-shift-e` in a pane with an agent. The panel opens on the right, where
 
 The panel shows one session: the session of the terminal that has the focus. When you go to another terminal, the panel shows the session of that terminal and nothing of the last one.
 
+The panel has four sections. A band starts each section, and a click on the band folds the section or opens it.
+
 - **Environment** shows the folder, the branch and the pull request number.
-- The files that the agent wrote are in categories: **Handoffs**, **Briefs**, **Plans and specs**, **Pull request texts**, **Pages**, **Memory**, **Other files**, and **Code** for the files in a git repository. The file name and the path decide the category.
-- A category shows its 5 files that changed last. **See more** shows all of them.
+- **Files** shows the files that the agent wrote, in categories: **Handoffs**, **Briefs**, **Plans and specs**, **Pull request texts**, **Pages**, **Memory**, and **Code** for the files in a git repository. The file name and the path decide the category. A file that fits no category is not listed.
+  - A row shows the title of the file, which is its first heading. A file with no heading shows its name.
+  - A category shows its 5 files that changed last. **See more** shows all of them.
+  - In **Code**, green (`A`, "new file") is a file that the agent made. Amber (`M`, "3 edits") is a file that it edited.
 - **Changes** counts the uncommitted files of the folder. **Open Changes** shows the Changes panel.
-- **Background tasks** lists the helper agents of the session and the commands that it started in the background.
+- **Background tasks** lists the helper agents and the background commands that run now. **Show ended tasks** lists the others.
 
 Click a file to read it in the panel. Click **Copy path**, or right-click the row, to copy its absolute path. Click a background task to read the end of its output.
 

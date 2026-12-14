@@ -7,7 +7,9 @@ Prints one JSON object. With size equal to the size of the transcript now, print
 {"same": true}: nothing was written since the last scan.
 
   files  each file that the session wrote or edited with a file tool, newest first:
-         {path, tool, count, at, exists, repo, modified}. modified is the time that the
+         {path, tool, count, new, title, at, exists, repo, modified}. new says that the
+         session made the file (false: it edited a file that was there). title is the
+         first heading of a file outside a repository, or null. modified is the time that the
          file last changed, in seconds since 1970, and gives the order. repo is the top folder of the git
          repository that the file is in, or null: a handoff, a plan, a scratch file.
   tasks  each background task (a command or an agent that the session started and did
@@ -108,7 +110,7 @@ def read(path):
 
     with open(path, encoding="utf-8", errors="replace") as lines:
         for line in lines:
-            wanted = '"tool_use"' in line or "/tasks/" in line or "task-id" in line or "backgroundTaskId" in line or "agentId" in line
+            wanted = '"tool_use"' in line or "/tasks/" in line or "task-id" in line or "backgroundTaskId" in line or "agentId" in line or '"filePath"' in line
             if not wanted or '"type":"api-request-blob"' in line[:400] or '"type": "api-request-blob"' in line[:400]:
                 continue
             try:
@@ -127,7 +129,7 @@ def read(path):
                 name = block.get("name")
                 target = given.get(FILE_TOOLS.get(name, ""))
                 if isinstance(target, str) and os.path.isabs(target):
-                    seen = files.pop(target, None) or {"path": target, "tool": name, "count": 0}
+                    seen = files.pop(target, None) or {"path": target, "tool": name, "count": 0, "new": name == "Write"}
                     seen["count"] += 1
                     seen["at"] = at
                     files[target] = seen  # The newest is last.
@@ -135,6 +137,11 @@ def read(path):
                 if label and block.get("id"):
                     commands[block["id"]] = one_line(label)
             result = row.get("toolUseResult")
+            # The first write of a file says if the file was there before: "create" or "update".
+            if isinstance(result, dict) and isinstance(result.get("filePath"), str) and result.get("type") in ("create", "update"):
+                seen = files.get(result["filePath"])
+                if seen and seen["count"] == 1:
+                    seen["new"] = result["type"] == "create"
             if isinstance(result, dict):
                 task_id = result.get("backgroundTaskId") or (result.get("agentId") if result.get("isAsync") else None)
                 if isinstance(task_id, str) and TASK_ID.fullmatch(task_id + ".output"):
@@ -164,6 +171,27 @@ def read(path):
                     if entry and not entry["label"]:
                         entry["label"] = one_line(label)
     return list(files.values())[::-1][:MAX_FILES], list(tasks.values())[::-1][:MAX_TASKS]
+
+
+def title_of(path):
+    """The title that a text file gives itself: its first Markdown heading, or the
+    <title> or first <h1> of a page. None when it has none."""
+    kind = os.path.splitext(path)[1].lower()
+    if kind not in (".md", ".markdown", ".txt", ".html", ".htm"):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as source:
+            head = source.read(8192)
+    except OSError:
+        return None
+    if kind in (".html", ".htm"):
+        found = re.search(r"<title[^>]*>(.*?)</title>", head, re.S | re.I) or re.search(r"<h1[^>]*>(.*?)</h1>", head, re.S | re.I)
+        text = re.sub(r"<[^>]+>", "", found.group(1)) if found else ""
+    else:
+        found = re.search(r"^#{1,3}[ \t]+(.+?)[ \t#]*$", head, re.M)
+        text = found.group(1) if found else ""
+    text = one_line(text, 100)
+    return text or None
 
 
 def repos(paths):
@@ -197,6 +225,7 @@ def scan(path, size=None):
     for entry in files:
         entry["exists"] = os.path.exists(entry["path"])
         entry["repo"] = tops[entry["path"]]
+        entry["title"] = title_of(entry["path"]) if entry["exists"] and not entry["repo"] else None
         # When the file last changed: on disk, else (a deleted file) in the transcript.
         try:
             entry["modified"] = os.path.getmtime(entry["path"])

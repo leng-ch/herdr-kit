@@ -34,7 +34,8 @@ export function sessionTerminal(now, all) {
 
 // The categories of the files, in the order of the panel. A file goes to the first one
 // whose rule it meets. A file in a git repository is code; the others are what the
-// session made for people, sorted by their name.
+// session made for people, sorted by their name. A file that meets no rule (a scratch
+// file) is not listed.
 const CATEGORIES = [
   ["handoffs", "Handoffs", (file, name) => !file.repo && name.startsWith("handoff")],
   ["briefs", "Briefs", (file, name) => !file.repo && name.startsWith("brief")],
@@ -42,8 +43,7 @@ const CATEGORIES = [
   ["pr", "Pull request texts", (file, name) => !file.repo && /^(pr-|commit)/.test(name)],
   ["pages", "Pages", (file, name) => !file.repo && /\.html?$/.test(name)],
   ["memory", "Memory", (file) => !file.repo && file.path.startsWith(home() + "/.claude/")],
-  ["other", "Other files", (file) => !file.repo],
-  ["code", "Code", () => true],
+  ["code", "Code", (file) => Boolean(file.repo)],
 ];
 
 // [{ id, title, files }] for the categories that have files. The order of files stays:
@@ -52,7 +52,7 @@ export function categorize(files) {
   const groups = CATEGORIES.map(([id, title]) => ({ id, title, files: [] }));
   for (const file of files) {
     const name = baseName(file.path).toLowerCase();
-    groups[CATEGORIES.findIndex(([, , rule]) => rule(file, name))].files.push(file);
+    groups[CATEGORIES.findIndex(([, , rule]) => rule(file, name))]?.files.push(file);
   }
   return groups.filter((group) => group.files.length);
 }
@@ -61,6 +61,14 @@ export function categorize(files) {
 export function age(seconds, now = Date.now() / 1000) {
   const past = Math.max(0, now - seconds);
   return past < 60 ? "now" : past < 3600 ? Math.floor(past / 60) + "m" : past < 86400 ? Math.floor(past / 3600) + "h" : Math.floor(past / 86400) + "d";
+}
+
+// The folded sections are a choice of the person, not of one session: they stay.
+function readFolded() {
+  try { const ids = JSON.parse(localStorage.getItem("folded") ?? "[]"); return new Set(Array.isArray(ids) ? ids : []); } catch { return new Set(); }
+}
+function writeFolded(folded) {
+  try { localStorage.setItem("folded", JSON.stringify([...folded])); } catch {}
 }
 
 export default class Session extends View {
@@ -77,6 +85,8 @@ export default class Session extends View {
     this.viewError = "";
     this.note = null;         // { text, error }
     this.open = new Set();    // the categories that show all their files
+    this.ended = false;       // the tasks that ended are listed
+    this.folded = readFolded(); // the sections that show only their band; kept for all sessions
     this.serial = 0;
     this.loading = null;      // the serial of the load that runs
     if (checking()) return;
@@ -102,6 +112,7 @@ export default class Session extends View {
     this.serial++;
     this.brief = this.found = this.changes = this.viewing = this.note = null;
     this.open = new Set();
+    this.ended = false;
     this.code?.release(); this.code = null;
     this.changesAt = 0;
     this.state = terminal ? "loading" : "none";
@@ -190,41 +201,64 @@ export default class Session extends View {
       .on_click((_e, cx) => { cx.stop_propagation(); act(cx); }).child(label);
   }
 
-  heading(t, text, count) {
-    return h_flex().flex_none().h(26).px(8).gap(6).items_center().text_size(11).font_semibold().text_color(t.muted)
-      .child(text.toUpperCase()).when(count !== undefined, (el) => el.child(div().font_medium().text_color(t.dim).child(String(count))));
+  // The band that starts a section. A click folds the section to its band, or opens it.
+  band(t, id, text, count) {
+    const shut = this.folded.has(id);
+    return h_flex().id("ses-band-" + id).flex_none().h(30).px(10).gap(6).items_center().bg(t.raised).border_t(1).border_color(t.border).cursor_pointer()
+      .text_size(11).font_semibold().text_color(t.muted).hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => { if (shut) this.folded.delete(id); else this.folded.add(id); writeFolded(this.folded); cx.notify(); })
+      .child(div().flex_none().w(10).text_color(t.dim).child(shut ? "▸" : "▾"))
+      .child(text.toUpperCase())
+      .when(count !== undefined && count !== null, (el) => el.child(div().font_medium().text_color(t.dim).child(String(count))));
+  }
+
+  // The name of a category in the Files section.
+  label(t, text, count) {
+    return h_flex().flex_none().h(24).px(10).gap(6).items_end().pb(2).text_size(11).font_medium().text_color(t.muted)
+      .child(text).child(div().text_color(t.dim).child(String(count)));
   }
 
   fact(t, id, label, value, copyable) {
-    return h_flex().id(id).flex_none().h(24).px(8).gap(8).items_center().text_size(12)
+    return h_flex().id(id).flex_none().h(24).px(10).gap(8).items_center().text_size(12)
       .child(div().flex_none().w(64).text_color(t.dim).child(label))
       .child(div().flex_1().min_w(0).truncate().child(value))
       .when(Boolean(copyable), (el) => el.child(this.chip(t, id + "-copy", "Copy", (cx) => this.copy(copyable, cx))));
   }
 
+  // A file: its title (the first heading of the file, else its name) and when it changed.
+  // In a repository, green says that the session made the file and amber that it edited it.
   fileRow(t, id, file) {
-    return h_flex().id(id).flex_none().h(40).px(8).gap(8).items_center().rounded(7).cursor_pointer().hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => this.view(baseName(file.path), file.path, false, cx))
+    const name = baseName(file.path), title = file.title || name, code = Boolean(file.repo);
+    const color = file.new ? t.ansi2 : t.ansi3;
+    const small = () => div().flex_none().text_size(11).text_color(t.dim);
+    return h_flex().id(id).flex_none().h(40).px(10).gap(8).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => this.view(title, file.path, false, cx))
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.copy(file.path, cx); })
+      .when(code, (el) => el.child(div().flex_none().w(10).text_size(11).font_family(settings().font_family).text_color(color).child(file.new ? "A" : "M")))
       .child(v_flex().flex_1().min_w(0)
-        .child(div().truncate().text_size(12.5).text_color(file.exists ? t.foreground : t.dim).child(baseName(file.path) + (file.exists ? "" : " (deleted)")))
-        .child(div().truncate().text_size(11).text_color(t.dim).child(folderOf(file.path))))
-      .child(div().flex_none().text_size(11).text_color(t.dim).child((file.count > 1 ? file.count + " edits · " : "") + age(file.modified)))
+        .child(div().truncate().text_size(12.5).text_color(file.exists ? t.foreground : t.dim).child(title + (file.exists ? "" : " (deleted)")))
+        .child(h_flex().gap(4).min_w(0)
+          .when(code, (el) => el.child(small().text_color(color).child(file.new ? "new file" : file.count + (file.count === 1 ? " edit" : " edits"))))
+          .when(!code && title !== name, (el) => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(name)))
+          .child(small().child((code || title !== name ? "· " : "") + age(file.modified)))))
       .child(this.chip(t, id + "-copy", "Copy path", (cx) => this.copy(file.path, cx)));
   }
 
-  // One category: its heading, its newest files, and a row that shows the others.
+  // One category: its name, its newest files, and a row that shows the others.
   category(t, group, more) {
     const all = this.open.has(group.id), shown = group.files.slice(0, all ? MAX_ROWS : FIRST), rest = group.files.length - FIRST;
-    const toggle = () => div().id("ses-more-" + group.id).flex_none().h(24).px(8).flex().items_center().rounded(7).text_size(11.5).text_color(t.accent).cursor_pointer().hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => { if (all) this.open.delete(group.id); else this.open.add(group.id); cx.notify(); })
-      .child(all ? "See less" : "See more (" + rest + ")");
-    return [this.heading(t, group.title, group.files.length), ...shown.map((file, index) => this.fileRow(t, "ses-" + group.id + "-" + index, file)), ...(all ? more(group.files) : []), ...(rest > 0 ? [toggle()] : [])];
+    const toggle = () => this.link(t, "ses-more-" + group.id, all ? "See less" : "See more (" + rest + ")", (cx) => { if (all) this.open.delete(group.id); else this.open.add(group.id); cx.notify(); });
+    return [this.label(t, group.title, group.files.length), ...shown.map((file, index) => this.fileRow(t, "ses-" + group.id + "-" + index, file)), ...(all ? more(group.files) : []), ...(rest > 0 ? [toggle()] : [])];
+  }
+
+  link(t, id, text, act) {
+    return div().id(id).flex_none().h(24).px(10).flex().items_center().text_size(11.5).text_color(t.accent).cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => act(cx)).child(text);
   }
 
   taskRow(t, id, task) {
     const [word, color] = TASK[task.status] ?? [task.status, "dim"];
-    return h_flex().id(id).flex_none().h(32).px(8).gap(8).items_center().rounded(7).text_size(12.5)
+    return h_flex().id(id).flex_none().h(32).px(10).gap(8).items_center().text_size(12.5)
       .when(Boolean(task.output), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.view(task.label, task.output, true, cx)))
       .child(div().flex_none().size(7).rounded(4).bg(t[color]))
       .child(div().flex_1().min_w(0).truncate().child(task.label))
@@ -232,37 +266,41 @@ export default class Session extends View {
   }
 
   helperRow(t, id, helper) {
-    return h_flex().id(id).flex_none().h(32).px(8).gap(8).items_center().rounded(7).text_size(12.5).cursor_pointer().hover((s) => s.bg(t.hover))
+    return h_flex().id(id).flex_none().h(32).px(10).gap(8).items_center().text_size(12.5).cursor_pointer().hover((s) => s.bg(t.hover))
       .on_click(() => run("agent.focus", { terminal: helper.address }))
       .child(div().flex_none().size(7).rounded(4).bg(helper.status === "working" ? t.working : helper.status === "blocked" ? t.blocked : t.dim))
       .child(div().flex_1().min_w(0).truncate().child(helper.name || helper.title || helper.address))
       .child(div().flex_none().text_size(11).text_color(t.dim).child("agent " + helper.address + (helper.status ? " · " + helper.status : "")));
   }
 
+  // The four sections, each below its band: Environment, Files, Changes, Background tasks.
   lists(t) {
     const brief = this.brief, pane = this.pane(), folder = this.folder();
-    const groups = categorize(this.found?.files ?? []);
+    const groups = categorize(this.found?.files ?? []), listed = groups.reduce((sum, group) => sum + group.files.length, 0);
     const helpers = terminals().filter((other) => other.parent === this.terminal && other.state !== "finished");
-    const tasks = this.found?.tasks ?? [];
-    const more = (list) => (list.length > MAX_ROWS ? [div().px(8).py(4).text_size(11).text_color(t.dim).child("The " + MAX_ROWS + " newest of " + list.length + ".")] : []);
-    const empty = (text) => div().flex_none().px(8).py(4).text_size(12).text_color(t.dim).child(text);
+    const tasks = this.found?.tasks ?? [], running = tasks.filter((task) => task.status === "running"), ended = tasks.filter((task) => task.status !== "running");
+    const more = (list) => (list.length > MAX_ROWS ? [div().px(10).py(4).text_size(11).text_color(t.dim).child("The " + MAX_ROWS + " newest of " + list.length + ".")] : []);
+    const empty = (text) => div().flex_none().px(10).py(6).text_size(12).text_color(t.dim).child(text);
     const branch = pane?.branch ?? brief?.branch;
-    return v_flex().id("session-lists").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(1)
-      .child(this.heading(t, "Environment"))
-      .when(Boolean(folder), (el) => el.child(this.fact(t, "ses-folder", "Folder", short(folder), folder)))
-      .when(Boolean(branch), (el) => el.child(this.fact(t, "ses-branch", "Branch", branch, branch)))
-      .when(Boolean(brief?.pr), (el) => el.child(this.fact(t, "ses-pr", "Pull req.", "#" + brief.pr)))
-      .children(groups.flatMap((group) => this.category(t, group, more)))
-      .when(!groups.length, (el) => el.child(this.heading(t, "Files", 0)).child(empty("The agent wrote no file with a file tool yet.")))
-      .child(this.heading(t, "Changes"))
-      .child(h_flex().flex_none().h(28).px(8).gap(8).items_center().text_size(12)
+    const section = (id, title, count, rows) => [this.band(t, id, title, count), ...(this.folded.has(id) ? [] : [v_flex().flex_none().py(4).children(rows)])];
+    return v_flex().id("session-lists").flex_1().min_h(0).overflow_y_scrollbar()
+      .children(section("environment", "Environment", null, [
+        ...(folder ? [this.fact(t, "ses-folder", "Folder", short(folder), folder)] : []),
+        ...(branch ? [this.fact(t, "ses-branch", "Branch", branch, branch)] : []),
+        ...(brief?.pr ? [this.fact(t, "ses-pr", "Pull req.", "#" + brief.pr)] : []),
+      ]))
+      .children(section("files", "Files", listed, groups.length ? groups.flatMap((group) => this.category(t, group, more)) : [empty("The agent wrote no handoff, plan or code file yet.")]))
+      .children(section("changes", "Changes", this.changes, [h_flex().flex_none().h(28).px(10).gap(8).items_center().text_size(12)
         .child(div().flex_1().min_w(0).truncate().text_color(this.changes ? t.foreground : t.dim)
           .child(this.changes === null ? "Not a git repository, or not read yet." : this.changes === 0 ? "No uncommitted change in the folder." : this.changes + (this.changes === 1 ? " uncommitted file" : " uncommitted files") + " in the folder."))
-        .when(Boolean(find(layout(), "changes")), (el) => el.child(this.chip(t, "ses-changes", "Open Changes", () => run("layout.select", { stack: "panel-body", child: "changes" })))))
-      .child(this.heading(t, "Background tasks", helpers.length + tasks.length))
-      .children(helpers.map((helper, index) => this.helperRow(t, "ses-h-" + index, helper)))
-      .children(tasks.slice(0, MAX_ROWS).map((task, index) => this.taskRow(t, "ses-t-" + index, task)))
-      .when(!helpers.length && !tasks.length, (el) => el.child(empty("No background command or helper agent.")));
+        .when(Boolean(find(layout(), "changes")), (el) => el.child(this.chip(t, "ses-changes", "Open Changes", () => run("layout.select", { stack: "panel-body", child: "changes" }))))]))
+      .children(section("tasks", "Background tasks", helpers.length + running.length, [
+        ...helpers.map((helper, index) => this.helperRow(t, "ses-h-" + index, helper)),
+        ...running.map((task, index) => this.taskRow(t, "ses-t-" + index, task)),
+        ...(!helpers.length && !running.length ? [empty("No background command or helper agent runs now.")] : []),
+        ...(this.ended ? ended.slice(0, MAX_ROWS).map((task, index) => this.taskRow(t, "ses-d-" + index, task)) : []),
+        ...(ended.length ? [this.link(t, "ses-ended", this.ended ? "Hide ended tasks" : "Show " + ended.length + (ended.length === 1 ? " ended task" : " ended tasks"), (cx) => { this.ended = !this.ended; cx.notify(); })] : []),
+      ]));
   }
 
   message(t, what, hint) {

@@ -24,8 +24,10 @@ with tempfile.TemporaryDirectory() as tmp:
     handoff = os.path.join(tmp, "handoff one.md")
     plan = os.path.join(tmp, "plan.md")
     gone = os.path.join(tmp, "no-such-folder", "x.txt")
-    for age, path in enumerate((plan, handoff, code)):  # On disk, plan is the newest and code the oldest.
-        open(path, "w").write("x")
+    page, legacy = os.path.join(tmp, "page.html"), os.path.join(repo, "pkg", "legacy.go")
+    texts = {plan: "no heading here\n", handoff: "intro line\n\n## Handoff: the *retry* queue ##\n# Later\n", code: "# not a title: code has none\n", page: "<html><head><title> The <b>status</b>\n page </title></head>", legacy: "x"}
+    for age, path in enumerate((plan, handoff, code, page, legacy)):  # On disk, plan is the newest.
+        open(path, "w").write(texts[path])
         os.utime(path, (time.time() - 100 * age,) * 2)
     done, live, old = (os.path.join(tasks, name + ".output") for name in ("bdone1", "blive2", "bold33"))
     for path in (done, live, old):
@@ -50,7 +52,10 @@ with tempfile.TemporaryDirectory() as tmp:
         use("Write", {"file_path": gone}),
         use("Write", {"file_path": "relative.txt"}),
         use("Read", {"file_path": os.path.join(tmp, "only-read.txt")}),
-        use("Edit", {"file_path": handoff}),  # The newest: first in the list.
+        use("Edit", {"file_path": handoff}),  # The newest in the transcript.
+        use("Write", {"file_path": page}, use_id="w1"),
+        {"type": "user", "timestamp": now, "toolUseResult": {"type": "update", "filePath": page}, "message": {"content": [{"type": "tool_result", "tool_use_id": "w1", "content": "ok"}]}},
+        use("Edit", {"file_path": legacy, "old_string": "x", "new_string": "y"}),
         use("Bash", {"command": "sleep 100", "run_in_background": True}, use_id="b1"),
         result("b1", {"backgroundTaskId": "bdone1"}),
         {"type": "queue-operation", "timestamp": now, "content": "moved to the background as task bdone1, writing to " + done},
@@ -76,10 +81,14 @@ with tempfile.TemporaryDirectory() as tmp:
     files = found["files"]
     # The order is the time on disk, not the order of the transcript (there, handoff is the newest).
     # gone is not on disk: its time is the time of its row in the transcript (now, cut to the second).
-    assert [entry["path"] for entry in files] == [plan, gone, handoff, code], [entry["path"] for entry in files]
+    assert [entry["path"] for entry in files] == [plan, gone, handoff, code, page, legacy], [entry["path"] for entry in files]
     assert files[0]["modified"] == os.path.getmtime(plan) and abs(files[1]["modified"] - time.time()) < 5
     by = {entry["path"]: entry for entry in files}
-    assert by[handoff] == {"path": handoff, "tool": "Write", "count": 2, "at": now, "exists": True, "repo": None, "modified": os.path.getmtime(handoff)}, by[handoff]
+    assert by[handoff] == {"path": handoff, "tool": "Write", "count": 2, "new": True, "at": now, "exists": True, "repo": None, "title": "Handoff: the *retry* queue", "modified": os.path.getmtime(handoff)}, by[handoff]
+    assert by[plan]["title"] is None and by[gone]["title"] is None and by[code]["title"] is None, "no heading, no file, or a file of a repository: no title"
+    assert by[page]["title"] == "The status page", by[page]["title"]
+    assert by[page]["new"] is False, "a Write that the tool reports as an update is not a new file"
+    assert by[code]["new"] is True and by[legacy]["new"] is False, "a file first written is new; a file first edited was there"
     assert by[code]["repo"] == repo and by[code]["count"] == 2 and by[code]["tool"] == "Write"
     assert by[gone]["exists"] is False and by[gone]["repo"] is None
     tasks_found = {entry["id"]: entry for entry in found["tasks"]}

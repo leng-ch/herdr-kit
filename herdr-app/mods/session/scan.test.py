@@ -24,8 +24,9 @@ with tempfile.TemporaryDirectory() as tmp:
     handoff = os.path.join(tmp, "handoff one.md")
     plan = os.path.join(tmp, "plan.md")
     gone = os.path.join(tmp, "no-such-folder", "x.txt")
-    for path in (code, handoff, plan):
+    for age, path in enumerate((plan, handoff, code)):  # On disk, plan is the newest and code the oldest.
         open(path, "w").write("x")
+        os.utime(path, (time.time() - 100 * age,) * 2)
     done, live, old = (os.path.join(tasks, name + ".output") for name in ("bdone1", "blive2", "bold33"))
     for path in (done, live, old):
         open(path, "w").write("out")
@@ -73,9 +74,12 @@ with tempfile.TemporaryDirectory() as tmp:
     found = scan.scan(transcript)
     assert time.time() - start < 5, "a long picture does not make the scan slow"
     files = found["files"]
-    assert [entry["path"] for entry in files] == [handoff, gone, plan, code], [entry["path"] for entry in files]
+    # The order is the time on disk, not the order of the transcript (there, handoff is the newest).
+    # gone is not on disk: its time is the time of its row in the transcript (now, cut to the second).
+    assert [entry["path"] for entry in files] == [plan, gone, handoff, code], [entry["path"] for entry in files]
+    assert files[0]["modified"] == os.path.getmtime(plan) and abs(files[1]["modified"] - time.time()) < 5
     by = {entry["path"]: entry for entry in files}
-    assert by[handoff] == {"path": handoff, "tool": "Write", "count": 2, "at": now, "exists": True, "repo": None}, by[handoff]
+    assert by[handoff] == {"path": handoff, "tool": "Write", "count": 2, "at": now, "exists": True, "repo": None, "modified": os.path.getmtime(handoff)}, by[handoff]
     assert by[code]["repo"] == repo and by[code]["count"] == 2 and by[code]["tool"] == "Write"
     assert by[gone]["exists"] is False and by[gone]["repo"] is None
     tasks_found = {entry["id"]: entry for entry in found["tasks"]}

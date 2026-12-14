@@ -6,7 +6,7 @@ import { registerHooks } from "node:module";
 const harness = new URL("../pr/harness.mjs", import.meta.url).href;
 registerHooks({ resolve: (specifier, context, next) => (["gpui-kit", "gpui-base", "herdr"].includes(specifier) ? { url: harness, shortCircuit: true } : next(specifier, context)) });
 const { world, reset, cx, settle, collect } = await import("../pr/harness.mjs");
-const { default: Session, sessionTerminal, groupFiles } = await import("./main.js");
+const { default: Session, sessionTerminal, categorize, age } = await import("./main.js");
 
 // Which session: the focused terminal, else the agent of the tab of the focused pane.
 const two = [{ pane: "p1", terminal: "t1", tab: "a" }, { pane: "p2", terminal: "t2", tab: "a", status: "idle" }, { pane: "p3", terminal: null, mod: "pr", tab: "a" }, { pane: "p4", terminal: "t9", tab: "b", status: "idle" }];
@@ -14,16 +14,25 @@ assert.equal(sessionTerminal({ tab: "a", pane: "p1", terminal: "t1" }, two), "t1
 assert.equal(sessionTerminal({ tab: "a", pane: "p3", terminal: null }, two), "t2", "from the pull request pane: the agent of the same tab, not of another tab");
 assert.equal(sessionTerminal({ tab: "c", pane: "p8", terminal: null }, two), null);
 assert.equal(sessionTerminal(null, two), null);
-assert.deepEqual(groupFiles([{ path: "/a", repo: null }, { path: "/r/b", repo: "/r" }]), { artifacts: [{ path: "/a", repo: null }], edited: [{ path: "/r/b", repo: "/r" }] });
+// A file goes to the first category whose rule it meets; a category with no file is left out.
+const sorted = categorize(["/tmp/Handoff-x.md", "/tmp/brief-1.md", "/tmp/my-plan.md", "/tmp/spec.md", "/tmp/pr-12.md", "/tmp/commit-1.txt", "/tmp/page.html", "/home/me/.claude/projects/p/MEMORY.md", "/tmp/notes.txt", "/tmp/handoff-plan.html"]
+  .map((path) => ({ path, repo: null })).concat([{ path: "/repo/handoff-plan.md", repo: "/repo" }]));
+assert.deepEqual(sorted.map((group) => [group.title, group.files.map((file) => file.path.split("/").pop())]), [
+  ["Handoffs", ["Handoff-x.md", "handoff-plan.html"]], ["Briefs", ["brief-1.md"]], ["Plans and specs", ["my-plan.md", "spec.md"]], ["Pull request texts", ["pr-12.md", "commit-1.txt"]],
+  ["Pages", ["page.html"]], ["Memory", ["MEMORY.md"]], ["Other files", ["notes.txt"]], ["Code", ["handoff-plan.md"]]]);
+assert.deepEqual(categorize([{ path: "/repo/a.go", repo: "/repo" }]).map((group) => group.id), ["code"]);
+assert.deepEqual(categorize([]), []);
+assert.deepEqual([0, 59, 60, 3599, 3600, 86399, 86400 * 3, -50].map((past) => age(1000000 - past, 1000000)), ["now", "now", "1m", "59m", "1h", "23h", "3d", "now"]);
 
 const LAYOUT = (active, hidden) => ({ id: "root", children: [{ id: "panel", hidden, children: [{ id: "panel-body", active, children: [{ id: "files" }, { id: "changes" }, { id: "session" }] }] }] });
 const scans = {
   "/tr/one.jsonl": { size: 10, files: [
-    { path: "/tmp/handoff a.md", tool: "Write", count: 1, at: "x", exists: true, repo: null },
-    { path: "/tmp/plan.md", tool: "Write", count: 3, at: "x", exists: false, repo: null },
-    { path: "/repo/pkg/a.go", tool: "Edit", count: 2, at: "x", exists: true, repo: "/repo" }],
+    { path: "/tmp/handoff a.md", tool: "Write", count: 1, at: "x", exists: true, repo: null, modified: Date.now() / 1000 - 7200 },
+    { path: "/tmp/plan.md", tool: "Write", count: 3, at: "x", exists: false, repo: null, modified: Date.now() / 1000 - 300 },
+    { path: "/repo/pkg/a.go", tool: "Edit", count: 2, at: "x", exists: true, repo: "/repo", modified: Date.now() / 1000 }],
     tasks: [{ id: "b1", label: "npm run dev", status: "running", output: "/tmp/tasks/b1.output", at: "x" }, { id: "b2", label: "Review the diff", status: "completed", output: null, at: "x" }] },
-  "/tr/two.jsonl": { size: 20, files: [{ path: "/tmp/other-session.md", tool: "Write", count: 1, at: "x", exists: true, repo: null }], tasks: [] },
+  "/tr/empty.jsonl": { size: 1, files: [], tasks: [] },
+  "/tr/two.jsonl": { size: 20, files: [{ path: "/tmp/other-session.md", tool: "Write", count: 1, at: "x", exists: true, repo: null, modified: Date.now() / 1000 }], tasks: [] },
 };
 function world1(extra = {}) {
   reset({
@@ -52,27 +61,27 @@ function world1(extra = {}) {
   const { view, draw, click } = world1();
   draw(); await settle();
   let text = draw();
-  for (const part of ["Session", "t1", "~" === "" ? "" : "/repo", "fix", "#12", "handoff a.md", "plan.md (deleted)", "3 edits", "a.go", "/repo/pkg", "2 uncommitted files in the folder.", "npm run dev", "running", "Review the diff", "done", "reviewer", "agent t7 · working"]) assert.ok(text.includes(part), part);
+  for (const part of ["Session", "t1", "~" === "" ? "" : "/repo", "fix", "#12", "HANDOFFS", "PLANS AND SPECS", "CODE", "handoff a.md", "2h", "plan.md (deleted)", "3 edits · 5m", "a.go", "/repo/pkg", "2 uncommitted files in the folder.", "npm run dev", "running", "Review the diff", "done", "reviewer", "agent t7 · working"]) assert.ok(text.includes(part), part);
   assert.equal(text.includes("other-session.md"), false, "nothing of another session");
   assert.equal(text.includes("of two") || text.includes("ended-helper"), false, "a helper of another agent, or one that ended, is not listed");
   assert.deepEqual(world.calls.filter((call) => call.command === "python3").map((call) => call.args), [["/app/mods/session/scan.py", "/tr/one.jsonl"]]);
   // Copy the path, with the button and with a right click.
-  await click("ses-a-0-copy");
+  await click("ses-handoffs-0-copy");
   assert.equal(world.clipboard, "/tmp/handoff a.md");
   assert.ok(draw().includes("Copied /tmp/handoff a.md"));
-  world.rights.get("ses-e-0")({}, cx);
+  world.rights.get("ses-code-0")({}, cx);
   assert.equal(world.clipboard, "/repo/pkg/a.go");
   await click("ses-folder-copy");
   assert.equal(world.clipboard, "/repo");
   // A click shows the file; back goes to the lists.
-  text = await click("ses-a-0");
+  text = await click("ses-handoffs-0");
   assert.ok(text.includes("# Handoff\nbody") && text.includes("handoff a.md") && !text.includes("npm run dev"));
   assert.deepEqual(world.calls.at(-1), { command: "head", args: ["-c", "400000", "/tmp/handoff a.md"], options: undefined });
   await click("session-view-copy");
   assert.equal(world.clipboard, "/tmp/handoff a.md");
   text = await click("session-back");
   assert.ok(text.includes("npm run dev"));
-  assert.ok((await click("ses-a-1")).includes("This file is not there now."));
+  assert.ok((await click("ses-plans-0")).includes("This file is not there now."));
   await click("session-back");
   // A task with an output shows its end; one with none has no click.
   assert.ok((await click("ses-t-0")).includes("server started"));
@@ -90,7 +99,7 @@ function world1(extra = {}) {
   assert.equal(world.calls.filter((call) => call.command === "git").length, 1, "the folder is not counted at each look");
 
   // The focus goes to another terminal: its session only, and the viewer closes.
-  await click("ses-a-0");
+  await click("ses-handoffs-0");
   world.focused = { tab: "b", pane: "p2", terminal: "t2" };
   draw(); await settle();
   text = draw();
@@ -98,6 +107,30 @@ function world1(extra = {}) {
   for (const gone of ["handoff a.md", "a.go", "npm run dev", "reviewer", "# Handoff", "#12", "Copied"]) assert.equal(text.includes(gone), false, gone + " of the first session is gone");
   assert.equal(view.viewing, null);
   assert.ok(text.includes("of two"));
+}
+{ // A category shows its 5 newest files; "See more" shows all, "See less" goes back; another session starts closed.
+  const many = Array.from({ length: 8 }, (_unused, index) => ({ path: "/tmp/handoff-" + index + ".md", tool: "Write", count: 1, at: "x", exists: true, repo: null, modified: Date.now() / 1000 - index }));
+  scans["/tr/one.jsonl"].files.push(...many);
+  const { view, draw, click } = world1();
+  draw(); await settle();
+  let text = draw();
+  assert.ok(text.includes("See more (4)"), "9 handoffs: 5 shown, 4 more");
+  assert.ok(text.includes("handoff-3.md") && !text.includes("handoff-4.md"), "the order of the scan is kept: the newest first");
+  assert.equal(world.clicks.has("ses-more-plans") || world.clicks.has("ses-more-code"), false, "a category with 5 files or less has no such row");
+  text = await click("ses-more-handoffs");
+  assert.ok(text.includes("handoff-7.md") && text.includes("See less") && !text.includes("See more"));
+  world.timers[0](cx); await settle();
+  assert.ok(draw().includes("handoff-7.md"), "a look for news keeps the category open");
+  text = await click("ses-more-handoffs");
+  assert.ok(!text.includes("handoff-7.md") && text.includes("See more (4)"));
+  await click("ses-more-handoffs");
+  world.focused = { tab: "b", pane: "p2", terminal: "t2" };
+  draw(); await settle();
+  world.focused = { tab: "a", pane: "p1", terminal: "t1" };
+  draw(); await settle();
+  assert.ok(draw().includes("See more (4)"), "back on the first session, its categories are closed again");
+  assert.equal(view.open.size, 0);
+  scans["/tr/one.jsonl"].files.splice(-8);
 }
 { // An answer that comes late, for the terminal that had the focus before, changes nothing.
   let release;
@@ -149,6 +182,7 @@ function world1(extra = {}) {
     [{ files: { "/app/briefs/t1.json": JSON.stringify({ transcript: "/tr/none.jsonl" }) } }, "no such file"],
     [{ focused: { tab: "a", pane: "p1", terminal: "box/t1" }, panes: [{ pane: "p1", terminal: "box/t1", tab: "a" }] }, "This terminal is on another machine."],
     [{ focused: null }, "No terminal has the focus."],
+    [{ files: { "/app/briefs/t1.json": JSON.stringify({ transcript: "/tr/empty.jsonl" }) } }, "The agent wrote no file with a file tool yet."],
   ];
   for (const [extra, expected] of cases) {
     const { draw } = world1(extra);

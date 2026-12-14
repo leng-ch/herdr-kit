@@ -7,7 +7,8 @@ Prints one JSON object. With size equal to the size of the transcript now, print
 {"same": true}: nothing was written since the last scan.
 
   files  each file that the session wrote or edited with a file tool, newest first:
-         {path, tool, count, at, exists, repo}. repo is the top folder of the git
+         {path, tool, count, at, exists, repo, modified}. modified is the time that the
+         file last changed, in seconds since 1970, and gives the order. repo is the top folder of the git
          repository that the file is in, or null: a handoff, a plan, a scratch file.
   tasks  each background task (a command or an agent that the session started and did
          not wait for), newest first: {id, label, status, output, at}. status is
@@ -196,6 +197,12 @@ def scan(path, size=None):
     for entry in files:
         entry["exists"] = os.path.exists(entry["path"])
         entry["repo"] = tops[entry["path"]]
+        # When the file last changed: on disk, else (a deleted file) in the transcript.
+        try:
+            entry["modified"] = os.path.getmtime(entry["path"])
+        except OSError:
+            entry["modified"] = stamp(entry["at"])
+    files.sort(key=lambda entry: entry["modified"], reverse=True)
     for entry in tasks:
         entry["label"] = entry["label"] or "Background task " + entry["id"]
         if entry["output"] and not os.path.exists(entry["output"]):

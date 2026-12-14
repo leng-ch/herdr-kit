@@ -99,8 +99,8 @@ Press `cmd-shift-e` in a pane with an agent. The panel opens on the right, where
 The panel shows one session: the session of the terminal that has the focus. When you go to another terminal, the panel shows the session of that terminal and nothing of the last one.
 
 - **Environment** shows the folder, the branch and the pull request number.
-- **Artifacts** lists the files that the agent wrote outside a git repository: handoffs, plans, scratch files.
-- **Edited files** lists the files that the agent wrote or edited in a git repository.
+- The files that the agent wrote are in categories: **Handoffs**, **Briefs**, **Plans and specs**, **Pull request texts**, **Pages**, **Memory**, **Other files**, and **Code** for the files in a git repository. The file name and the path decide the category.
+- A category shows its 5 files that changed last. **See more** shows all of them.
 - **Changes** counts the uncommitted files of the folder. **Open Changes** shows the Changes panel.
 - **Background tasks** lists the helper agents of the session and the commands that it started in the background.
 

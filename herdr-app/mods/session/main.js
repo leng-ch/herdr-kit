@@ -13,6 +13,7 @@ import { panes, focused, terminals, exec, readTextFile, appHome, home, theme, se
 const TICK_MS = 4000;       // How often a shown panel looks for news.
 const GIT_MS = 15000;       // How often it counts the changed files of the folder.
 const MAX_ROWS = 200;       // Rows of one list on screen.
+const FIRST = 5;            // Files of a category before "See more".
 const MAX_TEXT = 400000;    // Bytes of a file or an output that the viewer shows.
 const TASK = { running: ["running", "working"], completed: ["done", "ansi2"], failed: ["failed", "ansi1"], killed: ["stopped", "ansi1"], unknown: ["no end reported", "dim"] };
 
@@ -31,10 +32,35 @@ export function sessionTerminal(now, all) {
   return (here.find((pane) => pane.status) ?? here[0])?.terminal ?? null;
 }
 
-// Files outside a git repository are what the session made for people: handoffs, plans,
-// scratch files. Files in a repository are its work on the code.
-export function groupFiles(files) {
-  return { artifacts: files.filter((file) => !file.repo), edited: files.filter((file) => file.repo) };
+// The categories of the files, in the order of the panel. A file goes to the first one
+// whose rule it meets. A file in a git repository is code; the others are what the
+// session made for people, sorted by their name.
+const CATEGORIES = [
+  ["handoffs", "Handoffs", (file, name) => !file.repo && name.startsWith("handoff")],
+  ["briefs", "Briefs", (file, name) => !file.repo && name.startsWith("brief")],
+  ["plans", "Plans and specs", (file, name) => !file.repo && /plan|spec|design/.test(name)],
+  ["pr", "Pull request texts", (file, name) => !file.repo && /^(pr-|commit)/.test(name)],
+  ["pages", "Pages", (file, name) => !file.repo && /\.html?$/.test(name)],
+  ["memory", "Memory", (file) => !file.repo && file.path.startsWith(home() + "/.claude/")],
+  ["other", "Other files", (file) => !file.repo],
+  ["code", "Code", () => true],
+];
+
+// [{ id, title, files }] for the categories that have files. The order of files stays:
+// scan.py gives the one that changed last first.
+export function categorize(files) {
+  const groups = CATEGORIES.map(([id, title]) => ({ id, title, files: [] }));
+  for (const file of files) {
+    const name = baseName(file.path).toLowerCase();
+    groups[CATEGORIES.findIndex(([, , rule]) => rule(file, name))].files.push(file);
+  }
+  return groups.filter((group) => group.files.length);
+}
+
+// "5m", "2h", "3d": how long ago, from seconds since 1970.
+export function age(seconds, now = Date.now() / 1000) {
+  const past = Math.max(0, now - seconds);
+  return past < 60 ? "now" : past < 3600 ? Math.floor(past / 60) + "m" : past < 86400 ? Math.floor(past / 3600) + "h" : Math.floor(past / 86400) + "d";
 }
 
 export default class Session extends View {
@@ -50,6 +76,7 @@ export default class Session extends View {
     this.code = null;
     this.viewError = "";
     this.note = null;         // { text, error }
+    this.open = new Set();    // the categories that show all their files
     this.serial = 0;
     this.loading = null;      // the serial of the load that runs
     if (checking()) return;
@@ -74,6 +101,7 @@ export default class Session extends View {
     this.terminal = terminal;
     this.serial++;
     this.brief = this.found = this.changes = this.viewing = this.note = null;
+    this.open = new Set();
     this.code?.release(); this.code = null;
     this.changesAt = 0;
     this.state = terminal ? "loading" : "none";
@@ -181,8 +209,17 @@ export default class Session extends View {
       .child(v_flex().flex_1().min_w(0)
         .child(div().truncate().text_size(12.5).text_color(file.exists ? t.foreground : t.dim).child(baseName(file.path) + (file.exists ? "" : " (deleted)")))
         .child(div().truncate().text_size(11).text_color(t.dim).child(folderOf(file.path))))
-      .when(file.count > 1, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(file.count + " edits")))
+      .child(div().flex_none().text_size(11).text_color(t.dim).child((file.count > 1 ? file.count + " edits · " : "") + age(file.modified)))
       .child(this.chip(t, id + "-copy", "Copy path", (cx) => this.copy(file.path, cx)));
+  }
+
+  // One category: its heading, its newest files, and a row that shows the others.
+  category(t, group, more) {
+    const all = this.open.has(group.id), shown = group.files.slice(0, all ? MAX_ROWS : FIRST), rest = group.files.length - FIRST;
+    const toggle = () => div().id("ses-more-" + group.id).flex_none().h(24).px(8).flex().items_center().rounded(7).text_size(11.5).text_color(t.accent).cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => { if (all) this.open.delete(group.id); else this.open.add(group.id); cx.notify(); })
+      .child(all ? "See less" : "See more (" + rest + ")");
+    return [this.heading(t, group.title, group.files.length), ...shown.map((file, index) => this.fileRow(t, "ses-" + group.id + "-" + index, file)), ...(all ? more(group.files) : []), ...(rest > 0 ? [toggle()] : [])];
   }
 
   taskRow(t, id, task) {
@@ -204,7 +241,7 @@ export default class Session extends View {
 
   lists(t) {
     const brief = this.brief, pane = this.pane(), folder = this.folder();
-    const { artifacts, edited } = groupFiles(this.found?.files ?? []);
+    const groups = categorize(this.found?.files ?? []);
     const helpers = terminals().filter((other) => other.parent === this.terminal && other.state !== "finished");
     const tasks = this.found?.tasks ?? [];
     const more = (list) => (list.length > MAX_ROWS ? [div().px(8).py(4).text_size(11).text_color(t.dim).child("The " + MAX_ROWS + " newest of " + list.length + ".")] : []);
@@ -215,12 +252,8 @@ export default class Session extends View {
       .when(Boolean(folder), (el) => el.child(this.fact(t, "ses-folder", "Folder", short(folder), folder)))
       .when(Boolean(branch), (el) => el.child(this.fact(t, "ses-branch", "Branch", branch, branch)))
       .when(Boolean(brief?.pr), (el) => el.child(this.fact(t, "ses-pr", "Pull req.", "#" + brief.pr)))
-      .child(this.heading(t, "Artifacts", artifacts.length))
-      .children(artifacts.slice(0, MAX_ROWS).map((file, index) => this.fileRow(t, "ses-a-" + index, file))).children(more(artifacts))
-      .when(!artifacts.length, (el) => el.child(empty("No handoff, plan or other file outside a repository yet.")))
-      .child(this.heading(t, "Edited files", edited.length))
-      .children(edited.slice(0, MAX_ROWS).map((file, index) => this.fileRow(t, "ses-e-" + index, file))).children(more(edited))
-      .when(!edited.length, (el) => el.child(empty("No file of a repository written or edited yet.")))
+      .children(groups.flatMap((group) => this.category(t, group, more)))
+      .when(!groups.length, (el) => el.child(this.heading(t, "Files", 0)).child(empty("The agent wrote no file with a file tool yet.")))
       .child(this.heading(t, "Changes"))
       .child(h_flex().flex_none().h(28).px(8).gap(8).items_center().text_size(12)
         .child(div().flex_1().min_w(0).truncate().text_color(this.changes ? t.foreground : t.dim)

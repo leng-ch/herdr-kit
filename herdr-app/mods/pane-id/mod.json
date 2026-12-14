@@ -4,5 +4,17 @@
   "cloned_from": {
     "name": "pane",
     "version": "0.1.16"
-  }
+  },
+  "palette": [
+    {
+      "title": "Pull request: show or hide beside this pane",
+      "command": "pane-id.pr",
+      "words": "pr github review diff comments approve toggle"
+    },
+    {
+      "title": "Session: show or hide the panel of this agent",
+      "command": "pane-id.session",
+      "words": "session environment artifacts handoff files background tasks"
+    }
+  ]
 }

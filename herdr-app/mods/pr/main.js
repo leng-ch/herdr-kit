@@ -7,7 +7,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, v_virtual_list, Scrollbar, TextView, TextareaState, Textarea, VirtualListScrollHandle } from "gpui-base";
-import { exec, theme, settings, props, panes, focused, agents, run, notify, nextCommand, checking, window } from "herdr";
+import { openOverlay, exec, theme, settings, props, panes, focused, agents, run, notify, nextCommand, checking, window } from "herdr";
 import { parseDiff, isLine } from "./diff.js";
 import { layoutItems, itemKey, commentTarget, targetLabel, timeline } from "./review.js";
 import { linesBlock, threadBlock, commentBlock, reviewBlock, descriptionBlock, draftBlock, textBlock } from "./context.js";
@@ -17,13 +17,16 @@ const STALE_MS = 120000;   // A pull request in the shown tab of an active windo
 const TICK_MS = 15000;
 const MAX_CARDS = 100;     // The conversation shows the newest entries.
 const MAX_LINE = 2000;     // A longer line of the diff is cut on screen.
+const DRAG_CLICK_MS = 250;  // The click that Herdr sends at the end of a drag comes in less than this.
+const SCROLLBAR = 12;       // The part of the box of the diff where its scrollbars are.
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 // The screen when there is no pull request to show: reason -> [what, what to do].
 const EMPTY = {
   "no-terminal": ["No terminal in this tab.", "Open this pane beside an agent or a shell, then press Refresh."],
   "no-git": ["This folder is not a git repository.", "Go to a repository in the terminal, then press Refresh."],
-  "no-pr": ["This branch has no pull request.", "Open one with: gh pr create"],
+  "no-dir": ["The folder of this terminal does not exist.", "Open this pane beside a terminal in a folder that exists."],
+  "no-pr": ["This branch has no pull request.", "In the terminal, check out the branch of the pull request, or open one with: gh pr create"],
   "no-remote": ["This repository has no GitHub remote.", ""],
   "auth": ["The GitHub CLI is not signed in.", "Run in a terminal: gh auth login"],
   "no-gh": ["The GitHub CLI (gh) did not start.", "Install it from https://cli.github.com, then press Refresh."],
@@ -70,6 +73,9 @@ export default class PullRequest extends View {
     this.loading = false;
     this.again = null;            // "reuse" | "fresh": a load that was asked for while another one ran
     this.typing = false;
+    this.drag = null;             // { key, moved }: the left button is down on a line of the diff
+    this.dragEnd = 0;             // when the last drag ended: the click that ends it is not a click
+    this.shift = false;           // Shift is down, as the last press or key change said
     this.serial = 0;
     this.focus = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
@@ -155,7 +161,7 @@ export default class PullRequest extends View {
         if (!same) {
           this.where = null;
           const found = await this.github.resolve(pane.cwd, on);
-          if (!found.ok) return this.fail(found.reason, found.message, quiet);
+          if (!found.ok) return this.fail(await this.gone(found.reason, pane.cwd, on) ? "no-dir" : found.reason, found.message, quiet);
           this.where = found.where;
         }
         where = this.where;
@@ -186,6 +192,13 @@ export default class PullRequest extends View {
   refresh(cx) {
     this.note = null;
     this.reload(cx, false);
+  }
+
+  // gh says many things when its folder is not there (a worktree that was removed), so
+  // the folder is asked for itself. Not after an answer that gh gives only from a folder.
+  async gone(reason, cwd, on) {
+    if (reason === "auth" || reason === "no-pr" || reason === "no-remote") return false;
+    try { return (await exec("test", ["-d", cwd], { on })).code === 1; } catch { return false; }
   }
 
   // A refresh in the background that fails keeps the pull request on screen.
@@ -260,15 +273,79 @@ export default class PullRequest extends View {
     cx.notify();
   }
 
-  // A click on an item of the diff. A second click on another line makes a range.
+  // A click on an item of the diff: that one line. The same line again: nothing selected.
+  // With Shift: from the first line of the selection to this line.
   clickItem(key, cx) {
+    if (this.drag?.moved || Date.now() - this.dragEnd < DRAG_CLICK_MS) return;
     const item = this.layout.items[this.layout.at.get(key)];
     if (!item) return;
     if (item.kind === "thread") return this.select({ kind: "thread", id: item.thread.id }, cx);
     if (item.kind === "draft") return this.select({ kind: "draft", id: item.draft.id }, cx);
     const sel = this.sel;
-    if (sel?.kind === "lines" && sel.a === sel.b && sel.a !== key) return this.select({ kind: "lines", a: sel.a, b: key }, cx);
+    if (this.shift && sel?.kind === "lines") return this.select({ kind: "lines", a: sel.a, b: key }, cx);
+    if (sel?.kind === "lines" && sel.a === key && sel.b === key) return this.select(null, cx);
     this.select({ kind: "lines", a: key, b: key }, cx);
+  }
+
+  // A right click on a file opens its menu (mods/pr-menu) at the pointer.
+  fileMenu(path, cx) {
+    this.touch(cx);
+    if (!this.termPane()) this.terminal = this.findTerminal();
+    openOverlay({ mod: "pr-menu", kind: "popup", width: 260, height: 90, props: { path, cwd: this.termPane()?.cwd ?? null, on: machineOf(this.terminal) } });
+  }
+
+  // The index in layout.items of the item under the pointer, from an event on the box
+  // of the diff. Event positions are window px; the list counts in layout px. inside:
+  // null when the pointer is not on an item (outside the box, or on a scrollbar).
+  pointIndex(event, inside) {
+    const at = event.local_position, box = event.bounds, count = this.layout.items.length;
+    if (!at || !count) return null;
+    const zoom = settings().zoom ?? 1, x = at.x / zoom, y = at.y / zoom;
+    const index = Math.floor((y + this.scroll.offset().y) / rowHeight(settings().font_size));
+    if (!inside) return Math.max(0, Math.min(count - 1, index));
+    if (!box || x < 0 || y < 0 || x > box.width / zoom - SCROLLBAR || y > box.height / zoom - SCROLLBAR) return null;
+    return index < count ? index : null;
+  }
+
+  // The left button goes down on a line: a drag can start. The line is selected by the
+  // click (clickItem), not here, so a press that does not move is one click.
+  press(event) {
+    this.shift = Boolean(event.modifiers?.shift);
+    this.drag = null;
+    const item = this.layout.items[this.pointIndex(event, true) ?? -1];
+    if (!item || item.n === undefined || this.shift) return;
+    this.drag = { key: itemKey(item), moved: false };
+  }
+
+  // The pointer moves with the button down: the lines from the press to the pointer,
+  // inside the file of the press. Near an edge of the list, the list scrolls by one line.
+  dragTo(event, cx) {
+    const drag = this.drag;
+    if (!drag) return;
+    const items = this.layout.items, from = this.layout.at.get(drag.key);
+    // A release outside the window gives no event: the next move without the button ends it.
+    if (event.pressed_button !== "left" || from === undefined) return this.release();
+    let to = this.pointIndex(event, false);
+    if (to === null) return;
+    let low = from, high = from;
+    while (low > 0 && items[low].kind !== "file") low--;
+    if (low !== from) low++;
+    while (high + 1 < items.length && items[high + 1].kind !== "file") high++;
+    to = Math.max(low, Math.min(high, to));
+    while (to !== from && items[to].n === undefined) to += to > from ? -1 : 1; // Not a thread or a draft.
+    if (to === from && !drag.moved) return;
+    drag.moved = true;
+    const key = itemKey(items[to]);
+    if (this.sel?.kind !== "lines" || this.sel.a !== drag.key || this.sel.b !== key) this.select({ kind: "lines", a: drag.key, b: key }, cx);
+    const row = rowHeight(settings().font_size), y = event.local_position.y / (settings().zoom ?? 1);
+    const view = this.scroll.viewport_size().height, top = Math.floor(this.scroll.offset().y / row);
+    if (y < row && top > 0) this.scroll.scroll_to_item(top - 1, "top");
+    else if (view > 0 && y > view - row && top + 1 < items.length) this.scroll.scroll_to_item(top + 1, "top");
+  }
+
+  release() {
+    if (this.drag?.moved) this.dragEnd = Date.now();
+    this.drag = null;
   }
 
   // Shows items[index] if it is not on screen.
@@ -561,8 +638,15 @@ export default class PullRequest extends View {
   }
 
   emptyScreen(t) {
-    const [what, hint] = this.phase === "loading" ? ["Reading the pull request…", ""] : EMPTY[this.empty.reason];
-    const detail = this.phase === "empty" && this.empty.message && this.empty.reason !== "no-pr" ? this.empty.message : "";
+    const reason = this.phase === "empty" ? this.empty.reason : null;
+    const seen = this.fixed ? null : this.seen;
+    let [what, hint] = reason ? EMPTY[reason] : ["Reading the pull request…", ""];
+    let detail = reason && this.empty.message ? this.empty.message : "";
+    if (reason === "no-pr") {
+      if (this.fixed) [what, hint, detail] = [this.empty.message || what, "", ""];
+      else { if (seen?.branch) what = 'The branch "' + seen.branch + '" has no pull request.'; detail = seen?.cwd ? "Folder: " + seen.cwd : ""; }
+    }
+    if (reason === "no-dir") detail = "Folder: " + seen.cwd;
     return v_flex().flex_1().min_h(0).p(24).gap(8).items_center().justify_center().text_size(13)
       .child(div().font_semibold().child(what))
       .when(Boolean(hint), (el) => el.child(div().text_color(t.muted).child(hint)))
@@ -652,6 +736,7 @@ export default class PullRequest extends View {
     const width = Math.max(300, this.longest * charWidth(size) + 2 * Math.ceil(this.digits * charWidth(size)) + 60);
     const jump = (file) => div().id("pr-file-" + file.index).flex_none().h(22).px(8).flex().items_center().gap(6).rounded(5).text_size(11.5).cursor_pointer().hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => this.goTo(this.layout.fileAt[file.index], cx))
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.fileMenu(file.path, cx); })
       .child(div().flex_none().w(10).text_color(file.status === "A" ? t.ansi2 : file.status === "D" ? t.ansi1 : t.blocked).child(file.status))
       .child(div().min_w(0).truncate().child(file.path));
     const strip = Math.min(this.diff.files.length, this.short() ? 2 : 5) * 22 + 8;
@@ -665,10 +750,17 @@ export default class PullRequest extends View {
       .when(this.layout.unplaced.length > 0, (el) => el.child(this.lost(t)))
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
         .child(div().id("pr-diff-x").size_full().overflow_x_scrollbar()
+          .on_mouse_down("left", (event) => this.press(event))
+          .on_window_mouse_move((event, cx) => this.dragTo(event, cx))
+          .on_window_mouse_up("left", () => this.release())
           .child(div().w_full().min_w(width).h_full().child(
             v_virtual_list("pr-diff", items.length, rowHeight(size), (index) => itemKey(items[index]),
               (range) => items.slice(range.start, range.end).map((item, offset) => this.item(item, range.start + offset, t, size, picked)))
-              .track_scroll(this.scroll).on_item_click((key, cx) => this.clickItem(key, cx)).size_full())))
+              .track_scroll(this.scroll).on_item_click((key, cx) => this.clickItem(key, cx))
+              .on_item_secondary_click((key, _e, cx) => {
+                const item = items[this.layout.at.get(key)];
+                if (item?.kind === "file") this.fileMenu(this.diff.files[item.file].path, cx);
+              }).size_full())))
         .child(Scrollbar.vertical("pr-diff").viewport_from_layout().absolute().inset_0()));
   }
 
@@ -724,7 +816,7 @@ export default class PullRequest extends View {
     const chosen = sel?.kind === "entry" || this.picked;
     return box
       .when(Boolean(chosen), (el) => el.child(title(this.picked ? "Selected text: " + firstLine(this.picked) : "Selected: " + (sel.id === "body" ? "the description" : "one entry of the conversation"))))
-      .when(!chosen && this.view === "files", (el) => el.child(title("Click a line. Click a second line to select the range. Click a comment to open its thread.")))
+      .when(!chosen && this.view === "files", (el) => el.child(title("Click a line. Drag over lines to select a range. Click a comment to open its thread.")))
       .child(this.composer(t, "A comment on the pull request, or the summary of your review."))
       .child(row().when(Boolean(chosen), (el) => el.child(send)).child(this.button(t, "pr-comment", "Comment", (cx) => this.comment(cx))).when(Boolean(chosen), (el) => el.child(clear)));
   }
@@ -749,6 +841,7 @@ export default class PullRequest extends View {
     const t = theme(), ready = this.phase === "ready" || (this.phase === "loading" && this.pr);
     return v_flex().id("pr-root").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.focus).on_key_down((event, cx) => this.key(event, cx))
+      .on_modifiers_changed((event) => { this.shift = Boolean(event.modifiers?.shift); })
       // The height in the px of the layout: a short pane gives the open thread less room.
       .on_size_change((size, cx) => {
         const height = size.height / (settings().zoom ?? 1);

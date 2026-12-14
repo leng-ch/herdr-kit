@@ -9,8 +9,8 @@ export function reset(overrides = {}) {
   Object.assign(world, {
     props: null, panes: [], focused: null, agents: [], window: { visible: true, active: true },
     gh: async () => ({ code: 0, stdout: "", stderr: "" }),
-    calls: [], runs: [], notices: [], clipboard: null, waiters: [],
-    clicks: new Map(), itemClick: null, selections: new Map(), keys: null, texts: [], timers: [], tasks: [], notified: 0, focusedView: 0,
+    calls: [], runs: [], notices: [], overlays: [], closed: [], run: null, read: null, terminals: [], layout: null, files: {}, shared: {}, released: 0, clipboard: null, waiters: [],
+    clicks: new Map(), itemClick: null, mouse: {}, zoom: 1, selections: new Map(), keys: null, texts: [], timers: [], tasks: [], notified: 0, focusedView: 0,
     storage: world.storage ?? new Map(),
   }, overrides);
 }
@@ -25,6 +25,7 @@ globalThis.localStorage = {
 // ---- gpui-kit and gpui-base ---------------------------------------------------
 
 const states = new WeakMap();
+const POINTER = new Set(["on_mouse_down", "on_window_mouse_move", "on_window_mouse_up", "on_modifiers_changed"]);
 const HANDLERS = new Set(["on_click", "on_item_click", "on_key_down", "on_selection_change"]);
 
 function attach(state, kid) {
@@ -42,6 +43,9 @@ function element(seed = {}) {
       return (...args) => {
         if (name === "id") state.id = args[0];
         else if (HANDLERS.has(name)) state.handlers[name] = args[0];
+        else if (name === "on_mouse_down" && args[0] === "right") state.handlers.on_right = args[1];
+        else if (name === "on_item_secondary_click") state.handlers.on_item_right = args[0];
+        else if (POINTER.has(name)) state.handlers[name] = args[args.length - 1];
         else if (name === "when") { if (args[0]) args[1](proxy); }
         else if (name === "hover") args[0](element());
         else if (name === "child") attach(state, args[0]);
@@ -55,8 +59,8 @@ function element(seed = {}) {
 }
 
 // What is on screen: the texts and the handlers of the root and of everything attached to it.
-function collect(root) {
-  world.clicks.clear(); world.selections.clear(); world.itemClick = null; world.keys = null; world.texts = [];
+export function collect(root) {
+  world.clicks.clear(); world.selections.clear(); world.itemClick = null; world.keys = null; world.texts = []; world.mouse = {}; world.rights = new Map(); world.itemRight = null;
   const walk = (state) => {
     world.texts.push(...state.texts);
     const { on_click, on_item_click, on_key_down, on_selection_change } = state.handlers;
@@ -64,6 +68,10 @@ function collect(root) {
     if (on_selection_change) world.selections.set(state.id, on_selection_change);
     if (on_item_click) world.itemClick = on_item_click;
     if (on_key_down) world.keys = on_key_down;
+    if (state.handlers.on_right) world.rights.set(state.id, state.handlers.on_right);
+    if (state.handlers.on_item_right) world.itemRight = state.handlers.on_item_right;
+    if (state.id === "pr-diff-x") world.mouse = { down: state.handlers.on_mouse_down, move: state.handlers.on_window_mouse_move, up: state.handlers.on_window_mouse_up };
+    if (state.handlers.on_modifiers_changed) world.modifiers = state.handlers.on_modifiers_changed;
     state.kids.forEach(walk);
   };
   walk(states.get(root));
@@ -74,11 +82,13 @@ export const div = () => element(), v_flex = () => element(), h_flex = () => ele
 export const Scrollbar = { vertical: () => element() };
 export const TextView = { markdown: (id, text) => { if (typeof text !== "string") throw new Error("markdown needs text"); return element({ id, texts: [text] }); } };
 export const Textarea = { new: () => element() };
+export const Editor = { new: (state) => element({ texts: [state.value] }) };
+export const EditorState = { new: (options) => ({ value: options.value, language: options.language, release() { world.released = (world.released ?? 0) + 1; } }) };
 export const TextareaState = { new: () => {
   let value = ""; const handlers = {};
   return { set_rows() {}, value: () => value, set_value: (next) => { if (typeof next !== "string") throw new Error("set_value needs text"); value = next; }, on: (event, handler) => { handlers[event] = handler; return true; }, emit: (event, cx) => handlers[event]?.({}, cx) };
 } };
-export const VirtualListScrollHandle = { new: () => ({ scrolled: [], scroll_to_item(index) { this.scrolled.push(index); }, offset: () => ({ x: 0, y: 0 }), viewport_size: () => ({ width: 0, height: 0 }) }) };
+export const VirtualListScrollHandle = { new: () => ({ scrolled: [], at: 0, view: 0, scroll_to_item(index) { this.scrolled.push(index); }, offset() { return { x: 0, y: this.at }; }, viewport_size() { return { width: 0, height: this.view }; } }) };
 
 // Draws every item, as a list with a very tall window does, and checks the keys.
 export function v_virtual_list(_id, count, _size, getKey, render) {
@@ -96,16 +106,25 @@ export function v_virtual_list(_id, count, _size, getKey, render) {
 // ---- herdr --------------------------------------------------------------------
 
 export const theme = () => new Proxy({}, { get: () => "#112233" });
-export const settings = () => ({ font_size: 14, font_family: "Mono", zoom: 1 });
+export const settings = () => ({ font_size: 14, font_family: "Mono", zoom: world.zoom });
 export const props = () => world.props;
 export const panes = () => world.panes;
 export const focused = () => world.focused;
 export const agents = () => world.agents;
+export const terminals = () => world.terminals ?? [];
+export const layout = () => world.layout ?? null;
+export const home = () => "/home/me";
+export const appHome = () => "/app";
+export const readTextFile = async (path) => (world.read ? world.read(path) : world.files?.[path] ?? null);
+export const shared = (key) => world.shared?.[key];
+export const setShared = (key, value) => { (world.shared ??= {})[key] = value; return null; };
 export const window = () => world.window;
 export const checking = () => false;
 export const run = (name, args) => { world.runs.push([name, args]); return null; };
+export const openOverlay = (spec) => { world.overlays.push(spec); return "o" + world.overlays.length; };
+export const closeOverlay = (id) => { world.closed.push(id); return null; };
 export const notify = (notice) => { world.notices.push(notice); return "n"; };
-export const exec = async (command, args, options) => { world.calls.push({ command, args, options }); return world.gh(args, options); };
+export const exec = async (command, args, options) => { world.calls.push({ command, args, options }); return world.run ? world.run(command, args, options) : world.gh(args, options); };
 export const nextCommand = () => new Promise((resolve) => { world.waiters.push(resolve); });
 
 // ---- What a test does ---------------------------------------------------------
@@ -146,6 +165,13 @@ export function mount(View) {
     // A command goes to every view, as "herdr-app do pr.<name>" does.
     async command(name) { for (const waiter of world.waiters.splice(0)) waiter(name); await new Promise((resolve) => setTimeout(resolve)); await settle(); return ui.draw(); },
     async tick() { for (const tick of world.timers) tick(cx); await settle(); return ui.draw(); },
+    // The pointer on the diff: index is the item of layout.items under it.
+    point(index, extra = {}) { const row = Math.ceil(14 * 1.8), zoom = world.zoom; return { local_position: { x: 50 * zoom, y: (index * row - view.scroll.at + 3) * zoom }, bounds: { x: 0, y: 0, width: 800 * zoom, height: 400 * zoom }, modifiers: { shift: false }, pressed_button: "left", ...extra }; },
+    press(index, extra) { ui.draw(); world.mouse.down(ui.point(index, extra), cx); },
+    drag(index, extra) { ui.draw(); world.mouse.move(ui.point(index, extra), cx); },
+    async right(id) { ui.draw(); const handler = world.rights.get(id); if (!handler) throw new Error("no right click on " + id); handler({}, cx); await settle(); return ui.draw(); },
+    async itemRight(key) { ui.draw(); world.itemRight(key, {}, cx); await settle(); return ui.draw(); },
+    release() { ui.draw(); world.mouse.up({}, cx); },
     type(text) { view.input.set_value(text); view.input.emit("change", cx); },
   };
   return ui;

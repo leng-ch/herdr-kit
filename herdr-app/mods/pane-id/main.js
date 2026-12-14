@@ -65,7 +65,12 @@ export default class Pane extends View {
     });
     if (checking()) return;
     cx.spawn(async () => {
-      for (;;) if ((await nextCommand()) === "brief") this.toggleCard();
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "brief") this.toggleCard();
+        if (command === "pr") this.togglePr();
+        if (command === "session") this.toggleSession();
+      }
     });
   }
 
@@ -118,6 +123,35 @@ export default class Pane extends View {
     if (!this.shownBrief(p)) return;
     const overlay = this.openCard(p.terminal, true);
     if (overlay) setShared("briefing.card", { overlay });
+  }
+
+  // The key command pane-id.pr, for the focused pane: a tab has one pull request pane
+  // (mods/pr) at most. The command closes it when the tab has one, and opens it when not.
+  togglePr() {
+    const p = this.me();
+    if (!p || focused()?.pane !== p.pane) return;
+    const open = panes().filter((other) => other.tab === p.tab && other.mod === "pr");
+    // The pane is told its terminal: a pane mod does not know which tab it is in.
+    const here = panes().filter((other) => other.tab === p.tab && other.terminal);
+    const terminal = p.terminal ?? (here.find((other) => other.status) ?? here[0])?.terminal;
+    if (!open.length) return run("pane.split", { direction: "right", pane: p.pane, mod: "pr", props: terminal ? { terminal } : {} });
+    for (const other of open) run("pane.close", { pane: other.pane });
+  }
+
+  // The key command pane-id.session, for the focused pane: shows the Session panel
+  // (mods/session) in the panel stack of the layout, or hides the panel when it shows it.
+  toggleSession() {
+    const p = this.me();
+    if (!p || focused()?.pane !== p.pane) return;
+    const find = (node, id) => (!node ? null : node.id === id ? node : (node.children ?? []).reduce((hit, child) => hit ?? find(child, id), null));
+    const root = layout(), panel = find(root, "panel"), body = find(root, "panel-body");
+    if (!panel || !body?.children?.some((child) => child.id === "session")) return;
+    // The tab bar remembers the panel of each space only for the panels named here.
+    const known = shared("workspace.panels") ?? ["files", "changes"];
+    if (!known.includes("session")) setShared("workspace.panels", [...known, "session"]);
+    if (!panel.hidden && body.active === "session") return run("layout.hide", { id: "panel" });
+    run("layout.select", { stack: "panel-body", child: "session" });
+    run("layout.show", { id: "panel" });
   }
 
   briefLine(t, p, brief) {

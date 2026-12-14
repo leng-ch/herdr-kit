@@ -65,13 +65,15 @@ async function open(state, extra) {
 { // Every reason for no pull request has a screen, and Refresh reads again.
   const cases = [
     [{ fail: { "pr view": { stderr: "failed to run git: fatal: not a git repository" } } }, "This folder is not a git repository."],
-    [{ fail: { "pr view": { stderr: 'no pull requests found for branch "fix"' } } }, "This branch has no pull request."],
+    [{ fail: { "pr view": { stderr: 'no pull requests found for branch "fix"' } } }, 'The branch "fix" has no pull request.'],
     [{ fail: { "pr view": { code: 4, stderr: "To get started with GitHub CLI, please run:  gh auth login" } } }, "The GitHub CLI is not signed in."],
     [{ fail: { "pr view": new Error("failed to spawn gh: No such file or directory") } }, "The GitHub CLI (gh) did not start."],
+    [{ fail: { "pr view": new Error("failed to spawn gh: No such file or directory"), "-d /repo": { code: 1 } } }, "The folder of this terminal does not exist."],
+    [{ fail: { "pr view": { stderr: "failed to run git: fatal: not a git repository" }, "-d /repo": { code: 1 } } }, "Folder: /repo"],
     [{ fail: { "pr view": { stderr: "none of the git remotes configured for this repository point to a known GitHub host" } } }, "This repository has no GitHub remote."],
     [{ fail: { "query=query(": { stderr: "gh: Something odd (HTTP 500)" } } }, "Something odd (HTTP 500)"],
     [{ view: { stdout: "{}" } }, "GitHub did not give the pull request."],
-    [{ answer: { data: { viewer: null, repository: { pullRequest: null } } } }, "This branch has no pull request."],
+    [{ answer: { data: { viewer: null, repository: { pullRequest: null } } } }, 'The branch "fix" has no pull request.'],
   ];
   for (const [state, text] of cases) {
     const { ui, github, view } = await open(state);
@@ -87,24 +89,79 @@ async function open(state, extra) {
   assert.ok(alone.ui.draw().includes("No terminal in this tab."));
   assert.equal(world.calls.length, 0, "no gh call with no folder");
 }
-{ // Lines: one click, a range with the second click, then Send to agent.
+{ // Lines: a click takes one line, the same click again clears it, a drag takes a range.
   const { ui, view } = await open();
+  const at = (key) => view.layout.at.get(key);
   await ui.click("pr-tab-files");
   let text = await ui.item("r4");
   assert.ok(text.includes("a.txt L2"));
-  text = await ui.item("r5");
-  assert.ok(text.includes("a.txt L2-L3"));
+  await ui.item("r5");
+  assert.deepEqual(view.sel, { kind: "lines", a: "r5", b: "r5" }, "a click on another line moves the selection: no range");
+  await ui.item("r5");
+  assert.equal(view.sel, null, "a click on the selected line clears it");
+  ui.press(at("r4")); ui.release();
+  assert.equal(view.sel, null, "a press that does not move selects nothing: the click does");
+  ui.press(at("r4")); ui.drag(at("r4"));
+  assert.equal(view.sel, null, "a move inside the line of the press is not a drag");
+  ui.drag(at("r5"));
   assert.deepEqual(view.sel, { kind: "lines", a: "r4", b: "r5" });
+  await ui.item("r5");
+  assert.deepEqual(view.sel, { kind: "lines", a: "r4", b: "r5" }, "a click during the drag changes nothing");
+  ui.release();
+  await ui.item("r5");
+  assert.deepEqual(view.sel, { kind: "lines", a: "r4", b: "r5" }, "the click that ends the drag changes nothing");
+  view.dragEnd = 0;
+  assert.ok(ui.draw().includes("a.txt L2-L3"));
   text = await ui.click("pr-send");
   assert.equal(world.clipboard, 'PR o/r#7 "Fix it" (fix → main)\nFile: a.txt lines 2-3\n~~~diff\n+TWO\n three\n~~~\n', "the thread item between the lines is not in the block");
   assert.deepEqual(world.runs, [["pane.focus", { terminal: "t1" }], ["terminal.paste", undefined]]);
   assert.ok(text.includes("Put in the input of t1."));
-  await ui.item("r8"); // A third click starts again.
-  assert.deepEqual(view.sel, { kind: "lines", a: "r8", b: "r8" });
-  await ui.item("r3"); // A range made upward.
-  assert.deepEqual(view.range(), [view.layout.at.get("r3"), view.layout.at.get("r8")]);
+  await ui.item("r4");
+  assert.deepEqual(view.sel, { kind: "lines", a: "r4", b: "r4" }, "a click on a line of the range takes that one line");
+  ui.drag(at("r9"));
+  assert.deepEqual(view.sel, { kind: "lines", a: "r4", b: "r4" }, "a move with no press before it is not a drag");
+  // A drag upward, to a thread, past the end of the file, and one that loses its release.
+  ui.press(at("r8")); ui.drag(at("r3"));
+  assert.deepEqual(view.range(), [at("r3"), at("r8")]);
+  ui.drag(at("tT1"));
+  assert.deepEqual(view.sel, { kind: "lines", a: "r8", b: "r5" }, "a drag that ends on a thread ends on the line before it");
+  ui.drag(at("r12"));
+  assert.deepEqual(view.sel, { kind: "lines", a: "r8", b: "r9" }, "a drag stays in the file where it started");
+  ui.drag(-40);
+  assert.deepEqual(view.sel, { kind: "lines", a: "r8", b: "r1" }, "above the list is the first line of the file");
+  ui.drag(at("r3"), { pressed_button: undefined });
+  assert.equal(view.drag, null, "a move without the button ends a drag that got no release");
+  ui.drag(at("r9"));
+  assert.deepEqual(view.sel, { kind: "lines", a: "r8", b: "r1" });
+  view.dragEnd = 0;
+  ui.press(at("tT1")); ui.drag(at("r9"));
+  assert.equal(view.drag, null, "a thread starts no drag");
+  ui.press(at("r4"), { local_position: { x: 795, y: 3 } });
+  assert.equal(view.drag, null, "a press on the scrollbar starts no drag");
+  // Shift and a click: from the first line of the selection to the line of the click.
+  await ui.item("r8");
+  ui.press(at("r3"), { modifiers: { shift: true } }); ui.drag(at("r5")); ui.release();
+  assert.deepEqual(view.sel, { kind: "lines", a: "r8", b: "r8" }, "with Shift the press starts no drag");
+  await ui.item("r3");
+  assert.deepEqual(view.sel, { kind: "lines", a: "r8", b: "r3" });
+  ui.press(at("r3")); ui.release(); await ui.item("r3");
+  assert.deepEqual(view.sel, { kind: "lines", a: "r3", b: "r3" }, "without Shift the next click is one line again");
+  world.modifiers({ modifiers: { shift: true } }, cx); await ui.item("r8");
+  assert.deepEqual(view.sel, { kind: "lines", a: "r3", b: "r8" }, "Shift is known from the keyboard when the press does not say it");
+  world.modifiers({ modifiers: { shift: false } }, cx);
   assert.ok(ui.draw().includes("A comment cannot cross two hunks."));
   assert.equal(await ui.click("pr-draft").then(() => view.drafts.length), 0, "a range that cannot take a comment makes no draft");
+  // At a zoom, the events are in window px. Near an edge, the list scrolls by one line.
+  world.zoom = 2;
+  ui.press(at("r3")); ui.drag(at("r5")); ui.release(); view.dragEnd = 0;
+  assert.deepEqual(view.sel, { kind: "lines", a: "r3", b: "r5" });
+  world.zoom = 1;
+  view.scroll.at = 3 * 26; view.scroll.view = 130; view.scroll.scrolled.length = 0;
+  ui.press(5); ui.drag(3);
+  assert.deepEqual(view.scroll.scrolled, [2], "at the top edge the list goes up by one line");
+  ui.drag(7);
+  assert.deepEqual(view.scroll.scrolled, [2, 4], "at the bottom edge it goes down by one line");
+  ui.release(); view.dragEnd = 0; view.scroll.at = 0; view.scroll.view = 0;
   await ui.click("pr-clear");
   assert.equal(view.sel, null);
   assert.ok((await ui.click("pr-tab-conversation") , await ui.command("send")).includes("Select a line, a comment or some text first."));
@@ -147,10 +204,23 @@ async function open(state, extra) {
   await ui.click("pr-card-tT4"); // A second click on the header clears it.
   assert.equal(view.sel, null);
 }
+{ // A right click on a file opens its menu: in the list of files and on its header in the diff.
+  const { ui } = await open();
+  await ui.click("pr-tab-files");
+  await ui.right("pr-file-1");
+  assert.deepEqual(world.overlays, [{ mod: "pr-menu", kind: "popup", width: 260, height: 90, props: { path: "b.txt", cwd: "/repo", on: null } }]);
+  await ui.itemRight("r0");
+  assert.equal(world.overlays[1].props.path, "a.txt");
+  await ui.itemRight("r4"); await ui.itemRight("tT1");
+  assert.equal(world.overlays.length, 2, "a right click on a line or a thread opens no menu");
+  world.panes = world.panes.filter((pane) => !pane.terminal);
+  await ui.right("pr-file-0");
+  assert.equal(world.overlays[2].props.cwd, null, "with no terminal the menu still opens");
+}
 { // A draft: made from a selection, kept on the machine, shown in the diff, deleted.
   const { ui, view } = await open();
   await ui.click("pr-tab-files");
-  await ui.item("r3"); await ui.item("r5");
+  ui.press(view.layout.at.get("r3")); ui.drag(view.layout.at.get("r5")); ui.release(); view.dragEnd = 0;
   assert.ok((await ui.click("pr-draft")).includes("Write the comment first."));
   ui.type("  Keep the old name.  ");
   let text = await ui.click("pr-draft");
@@ -354,7 +424,7 @@ async function open(state, extra) {
   assert.ok((await ui.tick()).includes("#8 Other"));
   world.panes[0].branch = "none";
   github.fail = { "pr view": { stderr: 'no pull requests found for branch "none"' } };
-  assert.ok((await ui.tick()).includes("This branch has no pull request."), "the old pull request does not stay for a branch that has none");
+  assert.ok((await ui.tick()).includes('The branch "none" has no pull request.'), "the old pull request does not stay for a branch that has none");
 }
 { // What GitHub can give that is odd.
   const empty = await open({ diff: "", answer: answer({ body: "", changedFiles: 0, comments: page([]), reviews: page([]), reviewThreads: page([]) }) });

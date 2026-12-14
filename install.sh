@@ -140,4 +140,5 @@ for tool in claude hc; do
   command -v "$tool" >/dev/null || echo "Warning: '$tool' is not on PATH. The summaries need it."
 done
 [ -d "$BACKUP" ] && echo "Replaced files are in $BACKUP"
-echo "Done. Press cmd-shift-b in Herdr to open the Briefing board."
+command -v gh >/dev/null || echo "Warning: 'gh' is not on PATH. The pull request pane needs it."
+echo "Done. Press cmd-shift-b in Herdr to open the Briefing board, cmd-shift-r for the pull request pane, and cmd-shift-e for the Session panel."

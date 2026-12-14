@@ -2,3 +2,7 @@
 __pycache__/
 *.pyc
 node_modules/
+# Herdr writes these into a mod folder when it checks the mod.
+herdr-app/mods/*/gpui-kit.d.ts
+herdr-app/mods/*/herdr.d.ts
+herdr-app/mods/*/jsconfig.json

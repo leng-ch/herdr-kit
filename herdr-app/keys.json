@@ -37,6 +37,8 @@
     "cmd-shift-/": "app.help",
     "cmd-b": "layout.toggle:sidebar",
     "cmd-shift-b": "mod.open:briefing",
+    "cmd-shift-r": "pane-id.pr",
+    "cmd-shift-e": "pane-id.session",
     "cmd-=": "app.zoom_in",
     "cmd-+": "app.zoom_in",
     "cmd--": "app.zoom_out",

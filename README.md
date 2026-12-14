@@ -9,8 +9,11 @@ My customizations of the Herdr desktop app, in one folder. Run one script to ins
 | `mods/briefing` | The Briefing board (`cmd-shift-b`) shows the goal, state and next step of every agent. |
 | `mods/pane-id` | Pane header with the terminal ID. A click copies it as `hc-t6`. A stopped agent shows its next step in the header. Hold the pointer on that line to see the goal and the state. Click the `Next` text on that card to put it in the input of the agent, without Enter. |
 | `mods/spaces-id` | Spaces sidebar with the terminal ID on each row. |
-| `layouts/main-id.json` | The layout that uses the three mods. |
-| `keys.json` | My key bindings, with `cmd-shift-b` for the board. |
+| `mods/pr-menu` | The menu of a file in the pull request pane. |
+| `mods/session` | The Session panel (`cmd-shift-e`) shows what the agent of the focused pane made: its files, its background tasks and the state of its folder. See [The Session panel](#the-session-panel). |
+| `mods/pr` | The pull request pane (`cmd-shift-r`) shows the GitHub pull request of the session beside its agent. See [The pull request pane](#the-pull-request-pane). |
+| `layouts/main-id.json` | The layout that uses the mods. |
+| `keys.json` | My key bindings, with `cmd-shift-b` for the board, `cmd-shift-r` for the pull request pane and `cmd-shift-e` for the Session panel. |
 | `settings.json` | Font, dark appearance, sounds. |
 | `skills/hc-address` | Agent skill: an agent acts on a terminal when a message contains `hc-t6`. |
 | `skills/hc` | Agent skill: an agent reads the `hc` manual, then runs and coordinates terminals and agents. |
@@ -25,6 +28,7 @@ My customizations of the Herdr desktop app, in one folder. Run one script to ins
 - `hc` (herdr-core) 0.1.22 or later
 - `python3`
 - Claude Code (`claude`), signed in. The summaries use it.
+- The GitHub CLI (`gh`), signed in (`gh auth login`). The pull request pane uses it.
 - The font `JetBrainsMono Nerd Font Mono`. Without it, Herdr uses JetBrains Mono.
 
 ## Install
@@ -39,7 +43,7 @@ To get a later change, run `git pull` in the folder, then run `./install.sh` aga
 
 The script does these things:
 
-1. Copies the three mods and the layout into `~/.config/herdr-app`.
+1. Copies the mods and the layout into `~/.config/herdr-app`.
 2. Merges `keys.json` and `settings.json`. A kit value replaces the same key on the machine. Other keys stay.
 3. Copies the five skills to `~/.agents/skills` and links each one into `~/.claude/skills`.
 4. Copies the three templates to `~/.config/herdr-core/templates`.
@@ -66,6 +70,59 @@ You can run the script again. It adds each hook only one time.
 python3 ~/.config/herdr-app/mods/briefing/brief.py backfill
 ```
 
+## The pull request pane
+
+Press `cmd-shift-r` in a tab with an agent. A pane opens on the right. Press `cmd-shift-r` again to close it: a tab has one pull request pane at most. The pane asks `gh` for the pull request of the branch in the folder of that agent.
+
+- **Conversation** shows the description, the comments, the reviews and the review threads.
+- **Files** shows the diff. A comment thread is below the line it is on.
+- Click a line to select it. Click it again to clear the selection. Hold the button and drag up or down to select a range, or hold Shift and click the last line. Click a thread to open it. Select text in a comment with the pointer.
+- Right-click a file, in the list of files or on its header in the diff, to open a menu that copies its absolute path or its path in the repository.
+- **Send to agent** puts the selected block in the input of the agent, without Enter. It uses the clipboard, so it replaces what you copied before.
+- **Add comment to the review** keeps a draft on this machine. **Submit the review**, **Approve** and **Request changes** send the drafts.
+- Each write that other people can see asks for **Confirm** first.
+
+Keys in the pane: `j`/`k` move the line, `shift-j`/`shift-k` extend the range, `n`/`shift-n` go to the next or the previous thread, `]`/`[` go to the next or the previous file, `s` sends to the agent, `r` reads the pull request again, `1`/`2` change the view, `Esc` clears the selection.
+
+To run the tests of the pane:
+
+```sh
+cd herdr-app/mods/pr && for t in diff review context github main; do node $t.test.mjs; done
+```
+
+`github.live.test.mjs` writes to a real pull request. Read its first lines before you run it.
+
+## The Session panel
+
+Press `cmd-shift-e` in a pane with an agent. The panel opens on the right, where Files and Changes are. Press `cmd-shift-e` again to hide it.
+
+The panel shows one session: the session of the terminal that has the focus. When you go to another terminal, the panel shows the session of that terminal and nothing of the last one.
+
+The panel has four sections. A band starts each section, and a click on the band folds the section or opens it.
+
+- **Environment** shows the folder, the branch and the pull request number.
+- **Files** shows the files that the agent wrote, in categories: **Handoffs**, **Briefs**, **Plans and specs**, **Pull request texts**, **Pages**, **Memory**, and **Code** for the files in a git repository. The file name and the path decide the category. A file that fits no category is not listed.
+  - A row shows the title of the file, which is its first heading. A file with no heading shows its name.
+  - A category shows its 5 files that changed last. **See more** shows all of them.
+  - In **Code**, green (`A`, "new file") is a file that the agent made. Amber (`M`, "3 edits") is a file that it edited.
+- **Changes** counts the uncommitted files of the folder. **Open Changes** shows the Changes panel.
+- **Background tasks** lists the helper agents and the background commands that run now. **Show ended tasks** lists the others.
+
+Click a file to read it in the panel. Click **Copy path**, or right-click the row, to copy its absolute path. Click a background task to read the end of its output.
+
+The panel reads the transcript of Claude Code. Thus it has these limits:
+
+- It needs the hooks of the Briefing board, which record the transcript of each terminal. A new session shows after its first turn ends.
+- It lists a file only when the agent used a file tool (`Write`, `Edit`). A file that a shell command made is not listed.
+- A background task shows "no end reported" when the transcript does not say how it ended and its output did not change for 6 hours.
+- It shows sessions of this machine only, and of Claude Code only.
+
+To run the tests of the panel:
+
+```sh
+cd herdr-app/mods/session && node main.test.mjs && python3 scan.test.py
+```
+
 ## Not in the kit
 
 - The summaries in `~/.config/herdr-app/briefs/`. Each machine writes its own.
@@ -74,9 +131,9 @@ python3 ~/.config/herdr-app/mods/briefing/brief.py backfill
 
 ## Uninstall
 
-1. Delete `mods/briefing`, `mods/pane-id` and `mods/spaces-id` in `~/.config/herdr-app`.
+1. Delete `mods/briefing`, `mods/pane-id`, `mods/spaces-id`, `mods/pr`, `mods/pr-menu` and `mods/session` in `~/.config/herdr-app`.
 2. Switch to the layout `main` with `cmd-shift-l`, then delete `layouts/main-id.json`.
-3. Remove the `cmd-shift-b` line from `keys.json`.
+3. Remove the `cmd-shift-b`, `cmd-shift-r` and `cmd-shift-e` lines from `keys.json`.
 4. Remove the two hooks with `briefing/brief.py` from `~/.claude/settings.json`.
 5. Delete `hc`, `hc-address`, `hc-team`, `herdr-app` and `herdr-mod` in `~/.agents/skills` and in `~/.claude/skills`.
 6. Delete `engineer.md`, `reviewer.md` and `verifier.md` in `~/.config/herdr-core/templates`.

@@ -88,6 +88,11 @@ export const TextareaState = { new: () => {
   let value = ""; const handlers = {};
   return { set_rows() {}, value: () => value, set_value: (next) => { if (typeof next !== "string") throw new Error("set_value needs text"); value = next; }, on: (event, handler) => { handlers[event] = handler; return true; }, emit: (event, cx) => handlers[event]?.({}, cx) };
 } };
+export const Input = { new: () => element() };
+export const InputState = { new: () => {
+  let value = ""; const handlers = {};
+  return { focused: 0, focus() { this.focused++; }, blur() {}, value: () => value, set_value: (next) => { value = next; }, on: (event, handler) => { handlers[event] = handler; return true; }, emit: (event, cx) => handlers[event]?.({}, cx) };
+} };
 export const VirtualListScrollHandle = { new: () => ({ scrolled: [], at: 0, view: 0, scroll_to_item(index) { this.scrolled.push(index); }, offset() { return { x: 0, y: this.at }; }, viewport_size() { return { width: 0, height: this.view }; } }) };
 
 // Draws every item, as a list with a very tall window does, and checks the keys.
@@ -124,7 +129,7 @@ export const run = (name, args) => { world.runs.push([name, args]); return null;
 export const openOverlay = (spec) => { world.overlays.push(spec); return "o" + world.overlays.length; };
 export const closeOverlay = (id) => { world.closed.push(id); return null; };
 export const notify = (notice) => { world.notices.push(notice); return "n"; };
-export const exec = async (command, args, options) => { world.calls.push({ command, args, options }); return world.run ? world.run(command, args, options) : world.gh(args, options); };
+export const exec = async (command, args, options) => { world.calls.push({ command, args, options }); return world.run ? world.run(command, args, options) : world.gh(args, options, command); };
 export const nextCommand = () => new Promise((resolve) => { world.waiters.push(resolve); });
 
 // ---- What a test does ---------------------------------------------------------
@@ -173,6 +178,7 @@ export function mount(View) {
     async itemRight(key) { ui.draw(); world.itemRight(key, {}, cx); await settle(); return ui.draw(); },
     release() { ui.draw(); world.mouse.up({}, cx); },
     type(text) { view.input.set_value(text); view.input.emit("change", cx); },
+    find(text) { view.search.set_value(text); view.search.emit("change", cx); return ui.draw(); },
   };
   return ui;
 }

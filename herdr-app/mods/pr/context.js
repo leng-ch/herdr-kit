@@ -20,7 +20,7 @@ function finish(parts) {
   return (text.length > MAX_LENGTH ? sanitize(text.slice(0, MAX_LENGTH)) + "\n… (cut: the block was longer than " + MAX_LENGTH + " characters)" : text) + "\n";
 }
 
-const head = (pr) => "PR " + pr.repo + "#" + pr.number + ' "' + pr.title + '" (' + pr.head + " → " + pr.base + ")";
+const head = (pr) => pr.local ? "Local changes in " + pr.repo + " (" + pr.head + " → " + pr.base + ")" : "PR " + pr.repo + "#" + pr.number + ' "' + pr.title + '" (' + pr.head + " → " + pr.base + ")";
 
 function fenced(language, text) {
   let fence = "~~~";

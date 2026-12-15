@@ -50,6 +50,28 @@ export function layoutItems(diff, threads, drafts) {
   return { items, at, fileAt, threadAt, unplaced };
 }
 
+// The part of a layout that is on screen: the header of each file that passes isShown,
+// and the rows of a file only when isOpen says so. comments counts the threads and the
+// drafts of each file, by file index, so a closed file can say that it has some.
+export function visibleLayout(full, diff, isShown, isOpen) {
+  const items = [], at = new Map(), fileAt = [], threadAt = [], comments = new Map();
+  let file = -1, shown = false, open = false;
+  for (const item of full.items) {
+    if (item.kind === "file") {
+      file = item.file;
+      shown = isShown(diff.files[file]);
+      open = shown && isOpen(diff.files[file]);
+    }
+    if (item.kind === "thread" || item.kind === "draft") comments.set(file, (comments.get(file) ?? 0) + 1);
+    if (!shown || (item.kind !== "file" && !open)) continue;
+    if (item.kind === "file") fileAt.push(items.length);
+    if (item.kind === "thread") threadAt.push(items.length);
+    at.set(itemKey(item), items.length);
+    items.push(item);
+  }
+  return { items, at, fileAt, threadAt, unplaced: full.unplaced, comments };
+}
+
 // What GitHub needs to put a comment on items[a..b], with the text of its last line,
 // or why the selection cannot take a comment.
 export function commentTarget(diff, items, a, b) {

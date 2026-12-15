@@ -25,8 +25,9 @@ const answer = (extra = {}) => ({ data: { viewer: { login: "me" }, repository: {
 // A gh for one test. "state" can change between calls; "fail" maps a word of the call to a failure.
 function gh(state = {}) {
   const s = { answer: answer(), diff: DIFF, view: { stdout: '{"number":7,"url":"https://github.com/o/r/pull/7"}' }, fail: {}, mutations: [], ...state };
-  world.gh = async (args) => {
+  world.gh = async (args, _options, command) => {
     const text = args.join(" ");
+    if (command === "git" || command === "sh") return s.git ? s.git(command, args) : { code: 128, stdout: "", stderr: "fatal: not a git repository" };
     for (const [word, result] of Object.entries(s.fail)) if (text.includes(word)) { if (result instanceof Error) throw result; return { code: 1, stdout: "", stderr: "", ...result }; }
     if (args[0] === "pr" && args[1] === "view" && !args.includes("--web")) return { code: 0, stdout: "", stderr: "", ...s.view };
     if (args[0] === "pr" && args[1] === "diff") return { code: 0, stdout: s.diff, stderr: "" };
@@ -42,12 +43,19 @@ function gh(state = {}) {
   return s;
 }
 const beside = (extra = {}) => ({ panes: [{ pane: "p1", terminal: "t1", tab: "tab", cwd: "/repo", branch: "fix", status: "idle" }, { pane: "p2", terminal: null, mod: "pr", tab: "tab" }], focused: { tab: "tab", pane: "p2", terminal: null }, agents: [{ address: "t1", status: "idle" }], ...extra });
+// Most tests work on the rows of the diff: every file is open for them.
+function unfold(view) {
+  if (!view.pr) return;
+  for (const file of view.diff.files) view.open.add(file.path);
+  view.relayout();
+}
 async function open(state, extra) {
   world.storage = new Map();
   reset(beside(extra));
   const github = gh(state);
   const ui = mount(PullRequest);
   await settle();
+  if (!extra?.closed) unfold(ui.view);
   return { ui, github, view: ui.view };
 }
 
@@ -88,6 +96,75 @@ async function open(state, extra) {
   const alone = await open({}, { panes: [{ pane: "p2", terminal: null, mod: "pr", tab: "tab" }] });
   assert.ok(alone.ui.draw().includes("No terminal in this tab."));
   assert.equal(world.calls.length, 0, "no gh call with no folder");
+}
+{ // A branch with no pull request shows its changes from git, and a pull request that comes later replaces them.
+  const git = (command, args) => {
+    const text = args.join(" "), out = (stdout) => ({ code: 0, stdout, stderr: "" });
+    if (command === "sh") return out("diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+fresh\n");
+    if (text.startsWith("rev-parse")) return out("/repo\nfix\n");
+    if (text.startsWith("symbolic-ref")) return out("origin/main\n");
+    if (text.startsWith("merge-base")) return out("abc123\n");
+    if (text.startsWith("diff")) return out(DIFF);
+    if (text.includes("status")) return out(" M a.txt\0A  b.txt\0?? new.txt\0");
+    if (text.startsWith("log")) return out("1a2b3c4\tann\t2026-01-05T08:00:00+00:00\tAdd b\n");
+    return { code: 1, stdout: "", stderr: "" };
+  };
+  for (const [fail, pullRequest] of [
+    [{ "pr view": { stderr: 'no pull requests found for branch "fix"' } }, "None. Open one with: gh pr create"],
+    [{ "pr view": { code: 4, stderr: "To get started with GitHub CLI, please run:  gh auth login" } }, "Not known. Run in a terminal: gh auth login"],
+    [{ "pr view": { stderr: "none of the git remotes configured for this repository point to a known GitHub host" } }, "None. This repository has no GitHub remote."],
+  ]) {
+    const { ui, github, view } = await open({ fail, git });
+    assert.equal(view.phase, "ready");
+    assert.equal(view.view, "files");
+    const files = ui.draw();
+    for (const text of ["Local", "fix → origin/main", "Files 3", "a.txt", "new.txt", "fresh", "+4", "−1"]) assert.ok(files.includes(text), text);
+    for (const id of ["pr-open", "pr-comment", "pr-submit", "pr-approve", "pr-composer"]) assert.equal(ui.has(id), false, id);
+    const overview = await ui.click("pr-tab-conversation");
+    for (const text of ["Parent branch", "origin/main", "/repo", "3 · +4 −1", "3 files (1 new)", pullRequest, "Commits not in origin/main: 1", "1a2b3c4", "Add b"]) assert.ok(overview.includes(text), text);
+    await ui.click("pr-tab-files");
+    await ui.item("r4");
+    assert.ok(ui.draw().includes("a.txt L2"));
+    for (const command of ["submit", "approve", "resolve", "confirm"]) await ui.command(command);
+    assert.equal(view.note, null, "a review command does nothing with no pull request");
+    await ui.click("pr-send");
+    assert.ok(world.clipboard.startsWith("Local changes in /repo (fix → origin/main)\nFile: a.txt lines 2-2"), world.clipboard);
+    github.fail = {};
+    await ui.click("pr-refresh");
+    assert.equal(view.pr.number, 7, "the pull request replaces the local changes");
+    assert.ok(ui.has("pr-open"));
+  }
+}
+{ // Files start closed. A click opens one, the search box and a status chip filter them.
+  const { ui, view } = await open({}, { closed: true });
+  let files = await ui.click("pr-tab-files");
+  assert.deepEqual(view.layout.items.map((item) => item.kind), ["file", "file"]);
+  for (const text of ["a.txt", "b.txt", "Modified 1", "Added 1", "2 files", "Expand all", "2 comments", "1 comment"]) assert.ok(files.includes(text), text);
+  assert.equal(files.includes("TWO"), false, "a closed file shows no line");
+  files = await ui.item("r0");
+  assert.ok(files.includes("TWO") && files.includes("@bob: Why T1?") && files.includes("Collapse all"));
+  assert.equal(view.sel, null, "a click on a file selects nothing");
+  await ui.item("r4");
+  await ui.item("r0");
+  assert.deepEqual([view.sel, view.layout.items.length], [null, 2], "a closed file takes its selection with it");
+  files = ui.find("B.TXT");
+  assert.deepEqual(view.layout.items.map((item) => view.diff.files[item.file].path), ["b.txt"]);
+  assert.ok(files.includes("1 of 2"));
+  assert.ok(ui.find("zzz").includes("No file matches."));
+  ui.find("");
+  await ui.click("pr-only-A");
+  assert.deepEqual(view.layout.items.map((item) => view.diff.files[item.file].path), ["b.txt"]);
+  await ui.click("pr-only-A");
+  await ui.click("pr-toggle-all");
+  assert.equal(view.layout.items.length, view.full.items.length, "Expand all opens every file");
+  await ui.click("pr-toggle-all");
+  assert.equal(view.layout.items.length, 2);
+  await ui.key("j"); await ui.key("enter");
+  assert.ok(view.open.has("a.txt"), "Enter opens the file of the selected row");
+  await ui.key("e"); await ui.key("n");
+  assert.deepEqual(view.sel, { kind: "thread", id: "T3" }, "the next thread opens its file");
+  await ui.key("/");
+  assert.equal(view.search.focused, 1);
 }
 { // Lines: a click takes one line, the same click again clears it, a drag takes a range.
   const { ui, view } = await open();
@@ -207,14 +284,14 @@ async function open(state, extra) {
 { // A right click on a file opens its menu: in the list of files and on its header in the diff.
   const { ui } = await open();
   await ui.click("pr-tab-files");
-  await ui.right("pr-file-1");
+  await ui.itemRight("r10");
   assert.deepEqual(world.overlays, [{ mod: "pr-menu", kind: "popup", width: 260, height: 90, props: { path: "b.txt", cwd: "/repo", on: null } }]);
   await ui.itemRight("r0");
   assert.equal(world.overlays[1].props.path, "a.txt");
   await ui.itemRight("r4"); await ui.itemRight("tT1");
   assert.equal(world.overlays.length, 2, "a right click on a line or a thread opens no menu");
   world.panes = world.panes.filter((pane) => !pane.terminal);
-  await ui.right("pr-file-0");
+  await ui.itemRight("r0");
   assert.equal(world.overlays[2].props.cwd, null, "with no terminal the menu still opens");
 }
 { // A draft: made from a selection, kept on the machine, shown in the diff, deleted.
@@ -494,6 +571,7 @@ async function open(state, extra) {
   world.focused = { tab: "tab", pane: "p3", terminal: null };
   const second = mount(PullRequest);
   await settle();
+  unfold(first.view); unfold(second.view);
   await second.command("files");
   assert.deepEqual([first.view.view, second.view.view], ["conversation", "files"]);
   world.focused = { tab: "tab", pane: "p1", terminal: "t1" };

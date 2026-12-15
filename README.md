@@ -74,20 +74,21 @@ python3 ~/.config/herdr-app/mods/briefing/brief.py backfill
 
 Press `cmd-shift-r` in a tab with an agent. A pane opens on the right. Press `cmd-shift-r` again to close it: a tab has one pull request pane at most. The pane asks `gh` for the pull request of the branch in the folder of that agent.
 
+- A branch with no pull request shows its changes from git. **Overview** shows the branch, the parent branch, the folder, the number of files changed, the files that are not committed and the commits that the parent branch does not have. **Files** shows the diff from the parent branch to the folder, with new files. The parent branch is the default branch of `origin`. **Send to agent** works; comments and reviews need a pull request. The pane reads git again every 30 seconds.
 - **Conversation** shows the description, the comments, the reviews and the review threads.
-- **Files** shows the diff. A comment thread is below the line it is on.
+- **Files** shows the changed files, all closed at first. A colour marks each file: modified, added, deleted or renamed. Click a file to open or close its diff. Type in the search box to filter the files by path, or click a status chip to show one status only. **Expand all** opens every file on screen. A comment thread is below the line it is on, and a closed file shows its number of comments.
 - Click a line to select it. Click it again to clear the selection. Hold the button and drag up or down to select a range, or hold Shift and click the last line. Click a thread to open it. Select text in a comment with the pointer.
 - Right-click a file, in the list of files or on its header in the diff, to open a menu that copies its absolute path or its path in the repository.
 - **Send to agent** puts the selected block in the input of the agent, without Enter. It uses the clipboard, so it replaces what you copied before.
 - **Add comment to the review** keeps a draft on this machine. **Submit the review**, **Approve** and **Request changes** send the drafts.
 - Each write that other people can see asks for **Confirm** first.
 
-Keys in the pane: `j`/`k` move the line, `shift-j`/`shift-k` extend the range, `n`/`shift-n` go to the next or the previous thread, `]`/`[` go to the next or the previous file, `s` sends to the agent, `r` reads the pull request again, `1`/`2` change the view, `Esc` clears the selection.
+Keys in the pane: `j`/`k` move the line, `shift-j`/`shift-k` extend the range, `n`/`shift-n` go to the next or the previous thread, `]`/`[` go to the next or the previous file, `Enter` opens or closes the file of the selected row, `e` opens or closes all files, `/` goes to the search box, `s` sends to the agent, `r` reads the pull request again, `1`/`2` change the view, `Esc` clears the selection.
 
 To run the tests of the pane:
 
 ```sh
-cd herdr-app/mods/pr && for t in diff review context github main; do node $t.test.mjs; done
+cd herdr-app/mods/pr && for t in diff review context github local main; do node $t.test.mjs; done
 ```
 
 `github.live.test.mjs` writes to a real pull request. Read its first lines before you run it.

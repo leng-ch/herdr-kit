@@ -3,17 +3,20 @@
 //
 // Opens as a pane ("pane.split" with mod "pr"). It finds the agent terminal in its
 // tab, asks gh for the pull request of the branch in that folder, and shows it.
+// A branch with no pull request shows its changes from git (local.js).
 // The logic is in diff.js, review.js, context.js and github.js, which have tests.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, v_virtual_list, Scrollbar, TextView, TextareaState, Textarea, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, v_virtual_list, Scrollbar, TextView, TextareaState, Textarea, InputState, Input, VirtualListScrollHandle } from "gpui-base";
 import { openOverlay, exec, theme, settings, props, panes, focused, agents, run, notify, nextCommand, checking, window } from "herdr";
 import { parseDiff, isLine } from "./diff.js";
-import { layoutItems, itemKey, commentTarget, targetLabel, timeline } from "./review.js";
+import { layoutItems, visibleLayout, itemKey, commentTarget, targetLabel, timeline } from "./review.js";
 import { linesBlock, threadBlock, commentBlock, reviewBlock, descriptionBlock, draftBlock, textBlock } from "./context.js";
 import { createGithub, diffKey } from "./github.js";
+import { createLocal } from "./local.js";
 
 const STALE_MS = 120000;   // A pull request in the shown tab of an active window is read again after this long.
+const LOCAL_STALE_MS = 30000;
 const TICK_MS = 15000;
 const MAX_CARDS = 100;     // The conversation shows the newest entries.
 const MAX_LINE = 2000;     // A longer line of the diff is cut on screen.
@@ -32,6 +35,16 @@ const EMPTY = {
   "no-gh": ["The GitHub CLI (gh) did not start.", "Install it from https://cli.github.com, then press Refresh."],
   "error": ["GitHub did not give the pull request.", ""],
 };
+const LOCAL_REASONS = new Set(["no-pr", "no-remote", "auth", "no-gh", "error"]);
+const NO_PR = {
+  "no-pr": "None. Open one with: gh pr create",
+  "no-remote": "None. This repository has no GitHub remote.",
+  "auth": "Not known. Run in a terminal: gh auth login",
+  "no-gh": "Not known. The GitHub CLI (gh) did not start.",
+  "error": "Not known. GitHub did not answer.",
+};
+const LOCAL_ONLY_OFF = new Set(["resolve", "submit", "approve", "request_changes", "confirm"]);
+const FILE_STATUS = { M: ["Modified", "ansi3"], A: ["Added", "ansi2"], D: ["Deleted", "ansi1"], R: ["Renamed", "ansi4"] };
 const STATE = { OPEN: ["Open", "ansi2"], DRAFT: ["Draft", "muted"], MERGED: ["Merged", "ansi5"], CLOSED: ["Closed", "ansi1"] };
 const DECISION = { APPROVED: ["Approved", "ansi2"], CHANGES_REQUESTED: ["Changes requested", "ansi1"], REVIEW_REQUIRED: ["Review required", "blocked"] };
 const CHECKS = { SUCCESS: ["Checks pass", "ansi2"], FAILURE: ["Checks fail", "ansi1"], ERROR: ["Checks fail", "ansi1"], PENDING: ["Checks run", "blocked"], EXPECTED: ["Checks run", "blocked"] };
@@ -56,12 +69,18 @@ let latest = null;
 export default class PullRequest extends View {
   init(_props, cx) {
     this.github = createGithub((args, options) => exec("gh", args, options));
+    this.local = createLocal((command, args, options) => exec(command, args, options));
     this.phase = "loading";       // "loading" | "ready" | "empty"
     this.empty = null;            // { reason, message } in phase "empty"
     this.pr = null;
     this.diff = parseDiff("");
     this.diffText = null;
-    this.layout = layoutItems(this.diff, [], []);
+    this.full = layoutItems(this.diff, [], []);
+    this.layout = visibleLayout(this.full, this.diff, () => true, () => false);
+    this.open = new Set();        // the paths of the files whose rows are shown
+    this.query = "";              // what the search box holds, in lower case
+    this.only = null;             // a key of FILE_STATUS: only the files with this status
+    this.longest = 0;
     this.entries = [];
     this.drafts = [];
     this.view = "conversation";   // "conversation" | "files"
@@ -87,6 +106,14 @@ export default class PullRequest extends View {
       if (!this.confirm) return;
       this.confirm = null;
       this.note = { text: "The text changed. Press the button again.", error: true };
+      cx.notify();
+    });
+    this.search = InputState.new({ placeholder: "Search files…" });
+    this.search.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
+    this.search.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    this.search.on("change", (_e, cx) => {
+      this.query = this.search.value().trim().toLowerCase();
+      if (this.pr) this.relayout();
       cx.notify();
     });
     const given = props() ?? {};
@@ -156,12 +183,17 @@ export default class PullRequest extends View {
         if (!this.termPane()) this.terminal = this.findTerminal();
         const pane = this.termPane();
         if (!pane?.cwd) return this.fail("no-terminal", "", quiet);
-        const same = reuse && this.where && this.seen?.cwd === pane.cwd && this.seen?.branch === pane.branch;
+        const unmoved = reuse && this.seen?.cwd === pane.cwd && this.seen?.branch === pane.branch;
         this.seen = { cwd: pane.cwd, branch: pane.branch };
-        if (!same) {
+        if (unmoved && this.pr?.local && Date.now() - (this.askedAt ?? 0) < STALE_MS) return await this.loadLocal(pane.cwd, on, this.pr.why, quiet);
+        if (!unmoved || !this.where) {
           this.where = null;
+          this.askedAt = Date.now();
           const found = await this.github.resolve(pane.cwd, on);
-          if (!found.ok) return this.fail(await this.gone(found.reason, pane.cwd, on) ? "no-dir" : found.reason, found.message, quiet);
+          if (!found.ok) {
+            if (await this.gone(found.reason, pane.cwd, on)) return this.fail("no-dir", found.message, quiet);
+            return await this.loadLocal(pane.cwd, on, found, quiet);
+          }
           this.where = found.where;
         }
         where = this.where;
@@ -181,6 +213,17 @@ export default class PullRequest extends View {
     const again = this.again;
     this.again = null;
     if (again) await this.load(cx, Boolean(this.pr), again === "reuse");
+  }
+
+  async loadLocal(cwd, on, why, quiet) {
+    const keepsPullRequest = quiet && this.pr && !this.pr.local && (why.reason === "error" || why.reason === "no-gh");
+    const loaded = LOCAL_REASONS.has(why.reason) && !keepsPullRequest ? await this.local.load(cwd, on) : null;
+    if (!loaded?.ok) return this.fail(why.reason, why.message, quiet);
+    const local = loaded.local;
+    this.show({
+      pr: { ...local, local: true, why: { reason: why.reason, message: why.message }, host: "local", repo: local.cwd, number: 0, title: local.branch, body: "", author: "", head: local.branch, base: local.base ?? "HEAD", comments: [], reviews: [], threads: [], more: false },
+      diff: loaded.diff, diffMessage: null,
+    });
   }
 
   // From a click, a key or the timer: their cx ends with them, so the work gets its own.
@@ -218,17 +261,17 @@ export default class PullRequest extends View {
       this.draftKey = key;
       this.sel = this.picked = this.confirm = null;
       this.diffText = null;
-      this.view = "conversation";
+      this.open = new Set();
+      this.view = pr.local ? "files" : "conversation";
     }
     if (diff !== this.diffText) {
       this.diffText = diff;
       this.diff = parseDiff(diff ?? "");
-      // The widest line, in columns: enough room for it, with every tab at its full four.
-      const columns = (text) => Math.min(text.length, MAX_LINE) + (text.includes("\t") ? 3 * (text.split("\t").length - 1) : 0);
-      this.longest = this.diff.rows.reduce((most, row) => (isLine(row) ? Math.max(most, columns(row.text)) : most), 0);
+      if (this.diff.files.length === 1) this.open.add(this.diff.files[0].path);
       this.digits = Math.max(3, String(this.diff.rows.reduce((most, row) => Math.max(most, row.new ?? 0, row.old ?? 0), 0)).length);
       if (this.sel?.kind === "lines") this.sel = null;
     }
+    if (pr.local) Object.assign(pr, { changedFiles: this.diff.files.length, additions: this.diff.files.reduce((sum, file) => sum + file.add, 0), deletions: this.diff.files.reduce((sum, file) => sum + file.del, 0) });
     this.pr = pr;
     this.diffMessage = diffMessage;
     this.entries = timeline(pr);
@@ -237,7 +280,13 @@ export default class PullRequest extends View {
   }
 
   relayout() {
-    this.layout = layoutItems(this.diff, this.pr.threads, this.drafts);
+    this.full = layoutItems(this.diff, this.pr.threads, this.drafts);
+    const words = this.query.split(/\s+/).filter(Boolean);
+    const passes = (file) => (!this.only || file.status === this.only) && words.every((word) => file.path.toLowerCase().includes(word));
+    this.layout = visibleLayout(this.full, this.diff, passes, (file) => this.open.has(file.path));
+    // The widest line on screen, in columns: enough room for it, with every tab at its full four.
+    const columns = (text) => Math.min(text.length, MAX_LINE) + (text.includes("\t") ? 3 * (text.split("\t").length - 1) : 0);
+    this.longest = this.layout.items.reduce((most, row) => (isLine(row) ? Math.max(most, columns(row.text)) : most), 0);
     const sel = this.sel;
     const gone = sel && (sel.kind === "lines" ? !this.layout.at.has(sel.a) || !this.layout.at.has(sel.b)
       : sel.kind === "thread" ? !this.pr.threads.some((thread) => thread.id === sel.id)
@@ -253,7 +302,37 @@ export default class PullRequest extends View {
     if (this.loading || this.busy || this.confirm || this.typing) return;
     const pane = this.termPane();
     const moved = !this.fixed && pane && this.seen && (pane.cwd !== this.seen.cwd || pane.branch !== this.seen.branch);
-    if (moved || Date.now() - (this.loadedAt ?? 0) > STALE_MS) this.reload(cx, true);
+    if (moved || Date.now() - (this.loadedAt ?? 0) > (this.pr?.local ? LOCAL_STALE_MS : STALE_MS)) this.reload(cx, true);
+  }
+
+  // ---- Files: open, closed, searched ------------------------------------------
+
+  toggleFile(path, cx) {
+    this.touch(cx);
+    if (!this.open.delete(path)) this.open.add(path);
+    this.relayout();
+    cx.notify();
+  }
+
+  // Opens every file on screen, or closes all when one of them is open.
+  toggleAll(cx) {
+    this.touch(cx);
+    const shown = this.layout.fileAt.map((index) => this.diff.files[this.layout.items[index].file].path);
+    if (shown.some((path) => this.open.has(path))) this.open.clear(); else for (const path of shown) this.open.add(path);
+    this.relayout();
+    cx.notify();
+  }
+
+  toggleSelectedFile(cx) {
+    const item = this.sel?.kind === "lines" ? this.layout.items[this.layout.at.get(this.sel.b)] : null;
+    if (item) this.toggleFile(this.diff.files[item.file].path, cx);
+  }
+
+  showOnly(status, cx) {
+    this.touch(cx);
+    this.only = this.only === status ? null : status;
+    this.relayout();
+    cx.notify();
   }
 
   // ---- Selection --------------------------------------------------------------
@@ -279,6 +358,7 @@ export default class PullRequest extends View {
     if (this.drag?.moved || Date.now() - this.dragEnd < DRAG_CLICK_MS) return;
     const item = this.layout.items[this.layout.at.get(key)];
     if (!item) return;
+    if (item.kind === "file") return this.toggleFile(this.diff.files[item.file].path, cx);
     if (item.kind === "thread") return this.select({ kind: "thread", id: item.thread.id }, cx);
     if (item.kind === "draft") return this.select({ kind: "draft", id: item.draft.id }, cx);
     const sel = this.sel;
@@ -313,7 +393,7 @@ export default class PullRequest extends View {
     this.shift = Boolean(event.modifiers?.shift);
     this.drag = null;
     const item = this.layout.items[this.pointIndex(event, true) ?? -1];
-    if (!item || item.n === undefined || this.shift) return;
+    if (!item || item.n === undefined || item.kind === "file" || this.shift) return;
     this.drag = { key: itemKey(item), moved: false };
   }
 
@@ -370,6 +450,7 @@ export default class PullRequest extends View {
 
   // Goes to the next or the previous thread (kind "thread") or file (kind "file") of the diff.
   jump(kind, by, cx) {
+    if (kind === "thread") { for (const thread of this.pr.threads) this.open.add(thread.path); this.relayout(); }
     const places = kind === "thread" ? this.layout.threadAt : this.layout.fileAt;
     if (!places.length) return;
     const sel = this.sel;
@@ -549,7 +630,7 @@ export default class PullRequest extends View {
   act(command, cx) {
     if (command === "focus") return this.focus.focus();
     if (command === "refresh") return this.refresh(cx);
-    if (!this.pr) return;
+    if (!this.pr || (this.pr.local && LOCAL_ONLY_OFF.has(command))) return;
     const actions = {
       conversation: () => { this.view = "conversation"; },
       files: () => { this.view = "files"; },
@@ -561,6 +642,9 @@ export default class PullRequest extends View {
       prev_thread: () => this.jump("thread", -1, cx),
       next_file: () => this.jump("file", 1, cx),
       prev_file: () => this.jump("file", -1, cx),
+      toggle_file: () => this.toggleSelectedFile(cx),
+      toggle_all: () => { this.view = "files"; this.toggleAll(cx); },
+      search: () => { this.view = "files"; this.search.focus(); },
       send: () => this.send(cx),
       resolve: () => this.resolve(cx),
       clear: () => this.select(null, cx),
@@ -581,7 +665,7 @@ export default class PullRequest extends View {
     const mods = event.modifiers;
     if (this.typing || mods.control || mods.alt || mods.platform) return;
     const command = { j: mods.shift ? "extend_down" : "down", k: mods.shift ? "extend_up" : "up", down: mods.shift ? "extend_down" : "down", up: mods.shift ? "extend_up" : "up",
-      n: mods.shift ? "prev_thread" : "next_thread", "]": "next_file", "[": "prev_file", s: "send", r: "refresh", 1: "conversation", 2: "files" }[event.key];
+      n: mods.shift ? "prev_thread" : "next_thread", "]": "next_file", "[": "prev_file", s: "send", r: "refresh", 1: "conversation", 2: "files", enter: "toggle_file", e: "toggle_all", "/": "search" }[event.key];
     if (!command) return;
     this.act(command, cx);
     cx.stop_propagation();
@@ -612,8 +696,8 @@ export default class PullRequest extends View {
     const pr = this.pr;
     return h_flex().flex_none().h(36).px(10).gap(8).items_center().border_b(1).border_color(t.border)
       .when(Boolean(pr), (el) => el
-        .child(this.chip(t, STATE[pr.state] ?? [pr.state, "muted"]))
-        .child(div().flex_1().min_w(0).truncate().font_semibold().child("#" + pr.number + " " + pr.title))
+        .child(this.chip(t, pr.local ? ["Local", "accent"] : STATE[pr.state] ?? [pr.state, "muted"]))
+        .child(div().flex_1().min_w(0).truncate().font_semibold().child(pr.local ? pr.title : "#" + pr.number + " " + pr.title))
         .child(div().flex_none().text_size(11).text_color(t.ansi2).child("+" + pr.additions))
         .child(div().flex_none().text_size(11).text_color(t.ansi1).child("−" + pr.deletions))
         .when(Boolean(DECISION[pr.decision]), (el) => el.child(this.chip(t, DECISION[pr.decision])))
@@ -621,7 +705,7 @@ export default class PullRequest extends View {
       .when(!pr, (el) => el.child(div().flex_1().font_semibold().child("Pull request")))
       .when(this.loading, (el) => el.child(div().flex_none().text_color(t.dim).frames(SPIN, 90)))
       .child(this.button(t, "pr-refresh", "Refresh", (cx) => this.refresh(cx), { off: this.loading }))
-      .when(Boolean(pr), (el) => el.child(this.button(t, "pr-open", "Open on GitHub", () => { exec("gh", ["pr", "view", String(pr.number), "--web", "-R", (pr.host === "github.com" ? "" : pr.host + "/") + pr.repo]).catch(() => {}); })));
+      .when(Boolean(pr) && !pr.local, (el) => el.child(this.button(t, "pr-open", "Open on GitHub", () => { exec("gh", ["pr", "view", String(pr.number), "--web", "-R", (pr.host === "github.com" ? "" : pr.host + "/") + pr.repo]).catch(() => {}); })));
   }
 
   tabs(t) {
@@ -630,11 +714,11 @@ export default class PullRequest extends View {
       .when(this.view === id, (el) => el.bg(t.selected).font_medium()).hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => { this.touch(cx); this.view = id; cx.notify(); }).child(label);
     return h_flex().flex_none().h(32).px(10).gap(4).items_center().border_b(1).border_color(t.border)
-      .child(tab("conversation", "Conversation " + (this.entries.length + 1)))
+      .child(tab("conversation", pr.local ? "Overview" : "Conversation " + (this.entries.length + 1)))
       .child(tab("files", "Files " + pr.changedFiles))
       .when(pr.more, (el) => el.child(div().flex_none().pl(6).text_size(11).text_color(t.blocked).child("GitHub has more comments than this shows.")))
       .child(div().flex_1())
-      .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(pr.head + " → " + pr.base + " · @" + pr.author));
+      .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(pr.head + " → " + pr.base + (pr.local ? "" : " · @" + pr.author)));
   }
 
   emptyScreen(t) {
@@ -697,16 +781,47 @@ export default class PullRequest extends View {
       .child(Scrollbar.vertical("pr-conversation").absolute().inset_0());
   }
 
+  overview(t) {
+    const pr = this.pr, newFiles = pr.untracked ? " (" + pr.untracked + " new)" : "";
+    const fact = (label, value) => h_flex().flex_none().gap(8).items_start()
+      .child(div().flex_none().w(110).text_color(t.muted).child(label))
+      .child(div().flex_1().min_w(0).child(value));
+    const commit = (entry) => h_flex().flex_none().h(24).gap(8).items_center()
+      .child(div().flex_none().text_color(t.accent).font_family(settings().font_family ?? "JetBrains Mono").child(entry.sha))
+      .child(div().flex_1().min_w(0).truncate().child(entry.subject))
+      .child(div().flex_none().text_size(11).text_color(t.dim).child(entry.author + " · " + when(entry.at)));
+    const box = () => v_flex().flex_none().px(10).py(8).gap(4).rounded(8).border_1().border_color(t.border).bg(t.surface).text_size(12.5);
+    return div().flex_1().min_h(60).relative()
+      .child(v_flex().id("pr-overview").absolute().inset_0().overflow_y_scroll().p(10).gap(8)
+        .child(box()
+          .child(fact("Branch", pr.head))
+          .child(fact("Parent branch", pr.base === "HEAD" ? "Not found. The diff shows the changes that are not committed." : pr.base))
+          .child(fact("Folder", pr.repo))
+          .child(fact("Files changed", pr.changedFiles + " · +" + pr.additions + " −" + pr.deletions))
+          .child(fact("Not committed", pr.changed + (pr.changed === 1 ? " file" : " files") + newFiles))
+          .child(fact("Pull request", NO_PR[pr.why.reason] ?? NO_PR.error)))
+        .child(box()
+          .child(div().font_semibold().child("Commits not in " + pr.base + ": " + pr.commits.length + (pr.moreCommits ? "+" : "")))
+          .when(!pr.commits.length, (el) => el.child(div().text_color(t.dim).child("None.")))
+          .children(pr.commits.map(commit))))
+      .child(Scrollbar.vertical("pr-overview").absolute().inset_0());
+  }
+
   item(item, index, t, size, picked) {
     const height = rowHeight(size), gutter = Math.ceil(this.digits * charWidth(size)) + 4;
     const on = picked && index >= picked[0] && index <= picked[1];
     const base = h_flex().w_full().h(height).flex_none().items_center();
     if (item.kind === "file") {
-      const file = this.diff.files[item.file];
-      return base.px(10).gap(8).bg(on ? t.selected : t.raised).border_t(1).border_color(t.border)
-        .child(div().flex_none().w(12).text_color(file.status === "A" ? t.ansi2 : file.status === "D" ? t.ansi1 : t.blocked).child(file.status))
-        .child(div().min_w(0).truncate().font_semibold().child(file.path))
-        .child(div().flex_none().text_color(t.ansi2).child("+" + file.add)).child(div().flex_none().text_color(t.ansi1).child("−" + file.del));
+      const file = this.diff.files[item.file], color = t[(FILE_STATUS[file.status] ?? FILE_STATUS.M)[1]];
+      const open = this.open.has(file.path), slash = file.path.lastIndexOf("/"), comments = this.layout.comments.get(item.file) ?? 0;
+      return base.pr(SCROLLBAR + 6).gap(8).bg(on ? t.selected : open ? t.raised : t.background).border_t(1).border_color(t.border)
+        .child(div().flex_none().w(3).h(height).bg(color))
+        .child(div().flex_none().w(10).text_color(t.muted).child(open ? "▾" : "▸"))
+        .child(div().flex_none().w(height - 8).h(height - 8).flex().items_center().justify_center().rounded(4).bg(color + "33").text_color(color).font_bold().child(file.status))
+        .child(div().flex_none().font_semibold().when(file.status === "D", (el) => el.line_through().text_color(color)).child(file.path.slice(slash + 1)))
+        .child(div().flex_none().text_color(t.ansi2).child("+" + file.add)).child(div().flex_none().text_color(t.ansi1).child("−" + file.del))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(slash >= 0 ? file.path.slice(0, slash) : ""))
+        .when(comments > 0 && !open, (el) => el.child(div().flex_none().text_color(t.accent).child(comments + (comments === 1 ? " comment" : " comments"))));
     }
     if (item.kind === "hunk" || item.kind === "note") return base.px(10).when(on, (el) => el.bg(t.selected)).text_color(t.dim).child(div().min_w(0).truncate().child(item.text));
     if (item.kind === "thread" || item.kind === "draft") {
@@ -723,10 +838,10 @@ export default class PullRequest extends View {
     }
     const text = item.text.length > MAX_LINE ? item.text.slice(0, MAX_LINE) + "…" : item.text;
     return base.gap(8)
-      .when(item.kind === "add", (el) => el.bg(t.ansi2 + "18")).when(item.kind === "del", (el) => el.bg(t.ansi1 + "18")).when(on, (el) => el.bg(t.selection))
+      .when(item.kind === "add", (el) => el.bg(t.ansi2 + "24")).when(item.kind === "del", (el) => el.bg(t.ansi1 + "24")).when(on, (el) => el.bg(t.selection))
       .child(div().w(gutter).flex_none().text_right().text_color(t.dim).child(item.old === undefined ? "" : String(item.old)))
       .child(div().w(gutter).flex_none().text_right().text_color(t.dim).child(item.new === undefined ? "" : String(item.new)))
-      .child(div().w(8).flex_none().text_color(t.dim).child(item.kind === "add" ? "+" : item.kind === "del" ? "−" : ""))
+      .child(div().w(8).flex_none().font_bold().text_color(item.kind === "add" ? t.ansi2 : t.ansi1).child(item.kind === "add" ? "+" : item.kind === "del" ? "−" : ""))
       .child(div().flex_1().min_w(0).child(printable(text) || " "));
   }
 
@@ -734,19 +849,28 @@ export default class PullRequest extends View {
     const size = settings().font_size, items = this.layout.items;
     const picked = this.sel?.kind === "lines" ? this.range() : null;
     const width = Math.max(300, this.longest * charWidth(size) + 2 * Math.ceil(this.digits * charWidth(size)) + 60);
-    const jump = (file) => div().id("pr-file-" + file.index).flex_none().h(22).px(8).flex().items_center().gap(6).rounded(5).text_size(11.5).cursor_pointer().hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => this.goTo(this.layout.fileAt[file.index], cx))
-      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.fileMenu(file.path, cx); })
-      .child(div().flex_none().w(10).text_color(file.status === "A" ? t.ansi2 : file.status === "D" ? t.ansi1 : t.blocked).child(file.status))
-      .child(div().min_w(0).truncate().child(file.path));
-    const strip = Math.min(this.diff.files.length, this.short() ? 2 : 5) * 22 + 8;
+    const total = this.diff.files.length, shown = this.layout.fileAt.length, anyOpen = this.layout.items.length > shown;
+    const counts = this.diff.files.reduce((map, file) => map.set(file.status, (map.get(file.status) ?? 0) + 1), new Map());
+    const only = (status) => {
+      const [label, name] = FILE_STATUS[status], color = t[name], on = this.only === status;
+      return h_flex().id("pr-only-" + status).flex_none().h(20).px(7).gap(5).items_center().rounded(5).border_1().border_color(on ? color : color + "55").bg(on ? color + "40" : color + "1c")
+        .text_size(11).font_semibold().text_color(color).cursor_pointer().hover((s) => s.bg(color + "40"))
+        .on_click((_e, cx) => this.showOnly(status, cx))
+        .child(div().flex_none().w(7).h(7).rounded(4).bg(color)).child(label + " " + counts.get(status));
+    };
     return v_flex().flex_1().min_h(60)
-      .when(this.diff.files.length > 1, (el) => el.child(div().flex_none().h(strip).relative().border_b(1).border_color(t.border)
-        .child(v_flex().id("pr-files").absolute().inset_0().overflow_y_scroll().p(4).children(this.diff.files.map(jump)))
-        .child(Scrollbar.vertical("pr-files").absolute().inset_0())))
+      .when(total > 1, (el) => el.child(h_flex().flex_none().h(36).px(10).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(h_flex().id("pr-search").flex_1().min_w(80).h(24).px(8).items_center().rounded(6).border_1().border_color(this.query ? t.accent : t.input).bg(t.background).cursor_text()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Input.new(this.search).flex_1().h_full().text_size(12).text_color(t.foreground)))
+        .children(Object.keys(FILE_STATUS).filter((status) => counts.has(status)).map(only))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(shown === total ? total + " files" : shown + " of " + total))
+        .child(this.button(t, "pr-toggle-all", anyOpen ? "Collapse all" : "Expand all", (cx) => this.toggleAll(cx), { off: !shown }))))
       .when(Boolean(this.diffMessage), (el) => el.child(div().flex_none().px(10).py(6).text_size(11.5).text_color(t.blocked).child("GitHub gave no diff: " + firstLine(this.diffMessage))))
       .when(this.diff.truncated, (el) => el.child(div().flex_none().px(10).py(4).text_size(11).text_color(t.blocked).child("The diff is long: this shows its first " + this.diff.rows.length + " lines.")))
-      .when(!items.length && !this.diffMessage, (el) => el.child(div().p(16).text_color(t.dim).child("This pull request changes no files.")))
+      .when(Boolean(this.pr.hiddenNew), (el) => el.child(div().flex_none().px(10).py(4).text_size(11).text_color(t.blocked).child(this.pr.hiddenNew + " more new files are not shown.")))
+      .when(!total && !this.diffMessage, (el) => el.child(div().p(16).text_color(t.dim).child(this.pr.local ? "This branch has no changes." : "This pull request changes no files.")))
+      .when(total > 0 && !shown, (el) => el.child(div().p(16).text_color(t.dim).child("No file matches.")))
       .when(this.layout.unplaced.length > 0, (el) => el.child(this.lost(t)))
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
         .child(div().id("pr-diff-x").size_full().overflow_x_scrollbar()
@@ -790,6 +914,12 @@ export default class PullRequest extends View {
     const clear = this.button(t, "pr-clear", "Clear", (cx) => this.select(null, cx));
     const box = v_flex().flex_none().p(8).gap(6).border_t(1).border_color(t.border).bg(t.chrome).text_size(12);
     const title = (text) => div().flex_none().min_w(0).truncate().text_color(t.muted).child(text);
+    if (this.pr.local) {
+      if (sel?.kind !== "lines") return box.child(title("Click a file to open it. Click a line, or drag over lines, then send them to the agent."));
+      const [a, b] = this.range();
+      const target = commentTarget(this.diff, this.layout.items, a, b);
+      return box.child(title(target.error ? (a === b ? "1 row selected." : (b - a + 1) + " rows selected.") : target.path + " " + targetLabel(target))).child(row().child(send).child(clear));
+    }
     if (sel?.kind === "lines") {
       const [a, b] = this.range();
       const target = commentTarget(this.diff, this.layout.items, a, b);
@@ -816,7 +946,7 @@ export default class PullRequest extends View {
     const chosen = sel?.kind === "entry" || this.picked;
     return box
       .when(Boolean(chosen), (el) => el.child(title(this.picked ? "Selected text: " + firstLine(this.picked) : "Selected: " + (sel.id === "body" ? "the description" : "one entry of the conversation"))))
-      .when(!chosen && this.view === "files", (el) => el.child(title("Click a line. Drag over lines to select a range. Click a comment to open its thread.")))
+      .when(!chosen && this.view === "files", (el) => el.child(title("Click a file to open it. Click a line, or drag over lines. Click a comment to open its thread.")))
       .child(this.composer(t, "A comment on the pull request, or the summary of your review."))
       .child(row().when(Boolean(chosen), (el) => el.child(send)).child(this.button(t, "pr-comment", "Comment", (cx) => this.comment(cx))).when(Boolean(chosen), (el) => el.child(clear)));
   }
@@ -852,10 +982,11 @@ export default class PullRequest extends View {
       })
       .child(this.header(t))
       .when(!ready, (el) => el.child(this.emptyScreen(t)))
-      .when(Boolean(ready), (el) => el.child(this.tabs(t)).child(this.view === "files" ? this.files(t) : this.conversation(t)).child(this.panel(t))
+      .when(Boolean(ready), (el) => el.child(this.tabs(t)).child(this.view === "files" ? this.files(t) : this.pr.local ? this.overview(t) : this.conversation(t))
+        .when(!this.pr?.local || this.view === "files", (el) => el.child(this.panel(t)))
         // How the last action ended, on its own line: the pane can be narrow.
         .when(Boolean(this.note), (el) => el.child(div().flex_none().px(10).py(4).text_size(11.5).text_color(this.note.error ? t.ansi1 : t.ansi2).child(this.note.text)))
-        .child(this.bar(t)));
+        .when(!this.pr?.local, (el) => el.child(this.bar(t))));
   }
 }
 

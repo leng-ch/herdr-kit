@@ -78,6 +78,7 @@ Press `cmd-shift-r` in a tab with an agent. A pane opens on the right. Press `cm
 - **Conversation** shows the description, the comments, the reviews and the review threads.
 - **Files** shows the changed files, all closed at first. A colour marks each file: modified, added, deleted or renamed. Click a file to open or close its diff. Type in the search box to filter the files by path, or click a status chip to show one status only. **Expand all** opens every file on screen. A comment thread is below the line it is on, and a closed file shows its number of comments.
 - Click a line to select it. Click it again to clear the selection. Hold the button and drag up or down to select a range, or hold Shift and click the last line. Click a thread to open it. Select text in a comment with the pointer.
+- A long line is cut on screen at 1,000 characters. Rest the pointer on a line that does not fit for 2 seconds: a popup shows all of it, wrapped, with **Copy**. Move the pointer into the popup to scroll it. It closes when the pointer leaves, or with `Esc` when the pane has the focus.
 - Right-click a file, in the list of files or on its header in the diff, to open a menu that copies its absolute path or its path in the repository.
 - **Send to agent** puts the selected block in the input of the agent, without Enter. It uses the clipboard, so it replaces what you copied before.
 - **Add comment to the review** keeps a draft on this machine. **Submit the review**, **Approve** and **Request changes** send the drafts.

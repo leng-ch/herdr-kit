@@ -8,5 +8,5 @@ const MAX_LENGTH = 400;
 
 export function promptText(next) {
   if (typeof next !== "string") return "";
-  return next.replace(UNSAFE, " ").replace(/ {2,}/g, " ").trim().slice(0, MAX_LENGTH);
+  return next.replace(UNSAFE, " ").replace(/ {2,}/g, " ").trim().slice(0, MAX_LENGTH).replace(/\p{Cs}$/u, ""); // Not half of an emoji at the end.
 }

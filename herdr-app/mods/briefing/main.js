@@ -361,7 +361,7 @@ export default class Briefing extends View {
       .overflow_hidden().cursor_pointer()
       .on_click((_e, cx) => { if (this.at !== index) { this.at = index; this.composing = false; this.handle.focus(); cx.notify(); } })
       .child(h_flex().gap(7).items_center()
-        .child(h_flex().flex_none().size(18).rounded(5).bg(fill).items_center().justify_center().text_size(10).font_bold().text_color(t.chrome).child((agent.space_name || "?")[0].toUpperCase()))
+        .child(h_flex().flex_none().size(18).rounded(5).bg(fill).items_center().justify_center().text_size(10).font_bold().text_color(t.chrome).child([...(agent.space_name || "?")][0].toUpperCase()))
         .child(div().flex_1().min_w(0).truncate().text_size(13.5).when(unread, (el) => el.font_bold()).when(!unread, (el) => el.font_medium()).child(agent.space_name))
         .child(div().flex_none().px(6).rounded(5).bg(t.raised).text_size(11).text_color(t.muted).font_family(settings().font_family).child(agent.address))
         .child(h_flex().flex_none().gap(5).items_center().text_size(11).text_color(st === "idle" ? t.muted : t[st] ?? t.muted)

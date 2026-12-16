@@ -10,7 +10,7 @@ export function reset(overrides = {}) {
     props: null, panes: [], focused: null, agents: [], window: { visible: true, active: true },
     gh: async () => ({ code: 0, stdout: "", stderr: "" }),
     calls: [], runs: [], notices: [], overlays: [], closed: [], run: null, read: null, terminals: [], layout: null, files: {}, shared: {}, released: 0, clipboard: null, waiters: [],
-    clicks: new Map(), itemClick: null, mouse: {}, zoom: 1, selections: new Map(), keys: null, texts: [], timers: [], tasks: [], notified: 0, focusedView: 0,
+    clicks: new Map(), itemClick: null, mouse: {}, zoom: 1, selections: new Map(), keys: null, texts: [], timers: [], waits: [], tasks: [], notified: 0, focusedView: 0,
     storage: world.storage ?? new Map(),
   }, overrides);
 }
@@ -25,11 +25,11 @@ globalThis.localStorage = {
 // ---- gpui-kit and gpui-base ---------------------------------------------------
 
 const states = new WeakMap();
-const POINTER = new Set(["on_mouse_down", "on_window_mouse_move", "on_window_mouse_up", "on_modifiers_changed"]);
+const POINTER = new Set(["on_mouse_down", "on_window_mouse_move", "on_window_mouse_up", "on_modifiers_changed", "on_mouse_move", "on_hover", "on_scroll_wheel"]);
 const HANDLERS = new Set(["on_click", "on_item_click", "on_key_down", "on_selection_change"]);
 
 function attach(state, kid) {
-  if (typeof kid === "string") return state.texts.push(kid);
+  if (typeof kid === "string") { if (/\p{Cs}/u.test(kid)) throw new Error("child() got half of an emoji"); return state.texts.push(kid); }
   const inner = states.get(kid);
   if (!inner) throw new Error("child() needs an element or a string, not " + String(kid));
   state.kids.push(inner);
@@ -48,6 +48,7 @@ function element(seed = {}) {
         else if (POINTER.has(name)) state.handlers[name] = args[args.length - 1];
         else if (name === "when") { if (args[0]) args[1](proxy); }
         else if (name === "hover") args[0](element());
+        else if (name === "whitespace_nowrap") state.nowrap = true;
         else if (name === "child") attach(state, args[0]);
         else if (name === "children") { if (!Array.isArray(args[0])) throw new Error("children() needs an array"); for (const kid of args[0]) attach(state, kid); }
         return proxy;
@@ -60,9 +61,9 @@ function element(seed = {}) {
 
 // What is on screen: the texts and the handlers of the root and of everything attached to it.
 export function collect(root) {
-  world.clicks.clear(); world.selections.clear(); world.itemClick = null; world.keys = null; world.texts = []; world.mouse = {}; world.rights = new Map(); world.itemRight = null;
+  world.clicks.clear(); world.selections.clear(); world.itemClick = null; world.keys = null; world.texts = []; world.nowrap = []; world.popup = null; world.mouse = {}; world.rights = new Map(); world.itemRight = null;
   const walk = (state) => {
-    world.texts.push(...state.texts);
+    world.texts.push(...state.texts); if (state.nowrap) world.nowrap.push(...state.texts);
     const { on_click, on_item_click, on_key_down, on_selection_change } = state.handlers;
     if (on_click) { if (world.clicks.has(state.id)) throw new Error("two elements with a click have the id " + state.id); world.clicks.set(state.id, on_click); }
     if (on_selection_change) world.selections.set(state.id, on_selection_change);
@@ -70,7 +71,8 @@ export function collect(root) {
     if (on_key_down) world.keys = on_key_down;
     if (state.handlers.on_right) world.rights.set(state.id, state.handlers.on_right);
     if (state.handlers.on_item_right) world.itemRight = state.handlers.on_item_right;
-    if (state.id === "pr-diff-x") world.mouse = { down: state.handlers.on_mouse_down, move: state.handlers.on_window_mouse_move, up: state.handlers.on_window_mouse_up };
+    if (state.id === "pr-peek") world.popup = state.handlers;
+    if (state.id === "pr-diff-x") world.mouse = { down: state.handlers.on_mouse_down, move: state.handlers.on_window_mouse_move, up: state.handlers.on_window_mouse_up, over: state.handlers.on_mouse_move, hover: state.handlers.on_hover, wheel: state.handlers.on_scroll_wheel };
     if (state.handlers.on_modifiers_changed) world.modifiers = state.handlers.on_modifiers_changed;
     state.kids.forEach(walk);
   };
@@ -137,7 +139,7 @@ export const nextCommand = () => new Promise((resolve) => { world.waiters.push(r
 export const cx = {
   notify() { world.notified++; },
   spawn(task) { const running = Promise.resolve(task(cx)); world.tasks.push(running); return running; },
-  timer: { every(_ms, tick) { world.timers.push(tick); } },
+  timer: { every(_ms, tick) { world.timers.push(tick); }, after(ms, done) { world.waits.push({ ms, done }); } },
   focus_handle: () => ({ focus() { world.focusedView++; } }),
   write_to_clipboard(text) { world.clipboard = text; },
   stop_propagation() {},
@@ -174,6 +176,9 @@ export function mount(View) {
     point(index, extra = {}) { const row = Math.ceil(14 * 1.8), zoom = world.zoom; return { local_position: { x: 50 * zoom, y: (index * row - view.scroll.at + 3) * zoom }, bounds: { x: 0, y: 0, width: 800 * zoom, height: 400 * zoom }, modifiers: { shift: false }, pressed_button: "left", ...extra }; },
     press(index, extra) { ui.draw(); world.mouse.down(ui.point(index, extra), cx); },
     drag(index, extra) { ui.draw(); world.mouse.move(ui.point(index, extra), cx); },
+    // The pointer with no button down, and the end of the wait that it started.
+    over(index, extra) { ui.draw(); world.mouse.over(ui.point(index, { pressed_button: undefined, ...extra }), cx); },
+    wait() { for (const wait of world.waits.splice(0)) wait.done(cx); return ui.draw(); },
     async right(id) { ui.draw(); const handler = world.rights.get(id); if (!handler) throw new Error("no right click on " + id); handler({}, cx); await settle(); return ui.draw(); },
     async itemRight(key) { ui.draw(); world.itemRight(key, {}, cx); await settle(); return ui.draw(); },
     release() { ui.draw(); world.mouse.up({}, cx); },

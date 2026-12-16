@@ -20,7 +20,6 @@ const TASK = { running: ["running", "working"], completed: ["done", "ansi2"], fa
 const find = (node, id) => (!node ? null : node.id === id ? node : (node.children ?? []).reduce((hit, child) => hit ?? find(child, id), null));
 const baseName = (path) => path.slice(path.lastIndexOf("/") + 1);
 const short = (path) => { const h = home(); return path === h ? "~" : path.startsWith(h + "/") ? "~" + path.slice(h.length) : path; };
-const folderOf = (path) => short(path.slice(0, Math.max(1, path.lastIndexOf("/"))));
 const sh = async (command, args, options) => { try { return await exec(command, args, options); } catch (error) { return { code: -1, stdout: "", stderr: String(error?.message ?? error) }; } };
 
 // The terminal whose session the panel shows: the terminal of the focused pane. With the

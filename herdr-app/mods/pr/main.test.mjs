@@ -514,9 +514,86 @@ async function open(state, extra) {
   const text = ghost.ui.draw();
   assert.ok(text.includes("Closed") && text.includes("@ghost") && text.includes("GitHub has more comments than this shows."));
   const long = await open({ diff: "diff --git a/l b/l\n--- a/l\n+++ b/l\n@@ -0,0 +1 @@\n+" + "x".repeat(5000) + "\n" });
-  assert.ok((await long.ui.click("pr-tab-files")).includes("x".repeat(2000) + "…"));
+  assert.ok((await long.ui.click("pr-tab-files")).includes("x".repeat(1000) + "…"));
   const many = await open({ answer: answer({ comments: page(Array.from({ length: 150 }, (_, index) => ({ id: "C" + index, author: { login: "bob" }, body: "n" + index, createdAt: "2026-01-01T00:00:" + String(index % 60).padStart(2, "0") + "Z" }))) }) });
   assert.ok(many.ui.draw().includes("older entries are on GitHub only."));
+}
+{ // The pointer rests on a line that does not fit: a popup with all of it.
+  const clock = Date.now; let now = 1e6; Date.now = () => now;
+  try {
+    const long = "\t" + "字".repeat(3000) + "END";
+    const { ui, view } = await open({ diff: "diff --git a/l b/l\n--- a/l\n+++ b/l\n@@ -1,2 +1,2 @@\n short\n-" + "o".repeat(1500) + "OLD\n+" + long + "\n" });
+    await ui.click("pr-tab-files");
+    const rest = (index) => { ui.over(index); now += 2000; return ui.wait(); };
+    ui.over(4); now += 1500; ui.over(4); now += 500;
+    assert.equal(world.waits.length, 1, "one timer for a whole movement");
+    assert.ok(!ui.wait().includes("END"), "the last move was 0.5 s ago");
+    assert.equal(world.waits[0].ms, 1500, "the timer waits for what is left");
+    now += 1500;
+    const shown = ui.wait();
+    assert.ok(shown.includes("字".repeat(3000) + "END") && shown.includes("l L2"), "the whole line, and where it is");
+    ui.over(4);
+    assert.ok(view.peek, "a move on the same line keeps it");
+    ui.over(2, { pressed_button: "left" });
+    assert.ok(view.peek, "a drag of the scrollbar of the popup that leaves the popup keeps it");
+    await ui.click("pr-peek-copy");
+    assert.equal(world.clipboard, long, "the copy has the text of the file, not what is drawn");
+    assert.equal(view.peek, null);
+    assert.ok(rest(3).includes("OLD") && view.peek.label === "l old L2");
+    ui.over(2);
+    assert.equal(view.peek, null, "another line closes it");
+    now += 2000; ui.wait();
+    assert.equal(view.peek, null, "a line that fits has no popup");
+    rest(0);
+    assert.equal(view.peek, null, "a file header has no popup");
+    view.peek = { key: "r4", text: "a\tbcd\t" + "y".repeat(2e5), label: "", top: 0, max: 200 };
+    const start = performance.now();
+    assert.ok(ui.draw().includes("a   bcd y"), "tabs go to the next stop of 4");
+    assert.ok(performance.now() - start < 2000, "the time to draw a line grows with its length, not with its square");
+    view.peek = null;
+    const closes = { leave: () => world.mouse.hover(false, cx), wheel: () => world.mouse.wheel({}, cx), press: () => ui.press(4), drag: () => { ui.press(4); ui.over(4, { pressed_button: "left" }); } };
+    for (const [name, close] of Object.entries(closes)) {
+      ui.over(4); ui.draw(); close(); ui.release(); now += 2000; ui.wait();
+      assert.equal(view.peek, null, name + " stops the wait");
+      rest(4); assert.ok(view.peek, name);
+      close(); ui.release();
+      assert.equal(view.peek, null, name + " closes the popup");
+    }
+    rest(4); view.sel = { kind: "lines", a: "r2", b: "r2" };
+    await ui.key("escape");
+    assert.ok(!view.peek && view.sel, "Esc closes the popup first");
+    ui.over(4); view.open.clear(); view.relayout(); now += 2000; ui.wait();
+    assert.equal(view.peek, null, "the line left the screen during the wait");
+    view.open.add("l"); view.relayout();
+    const tall = (extra) => { ui.over(4, { bounds: { x: 0, y: 0, width: 800, height: 400 }, ...extra }); now += 2000; ui.wait(); const peek = view.peek; view.unpeek(cx); return peek; };
+    assert.deepEqual([tall().top, tall().max], [130, 160], "below the line");
+    const up = tall({ bounds: { x: 0, y: 0, width: 800, height: 150 } });
+    assert.deepEqual([up.top, up.bottom, up.max], [undefined, 46, 104], "above it near the end of the pane");
+    world.zoom = 2;
+    assert.deepEqual([tall({ bounds: { x: 0, y: 0, width: 1600, height: 800 } }).top], [130], "zoom");
+  } finally { Date.now = clock; }
+}
+{ // Review additions: the popup keeps its events, follows its line, and no text is cut in half of an emoji.
+  const clock = Date.now; let now = 1e6; Date.now = () => now;
+  try {
+    const none = answer({ reviewThreads: page([]) }), diff = "diff --git a/l b/l\n--- a/l\n+++ b/l\n@@ -1,2 +1,2 @@\n short\n-" + "o".repeat(1500) + "\n+" + "x".repeat(999) + "😀" + "y".repeat(500) + "\n";
+    const start = async () => { const o = await open({ diff, answer: none }); await o.ui.click("pr-tab-files"); o.ui.over(4); now += 2000; o.ui.wait(); assert.ok(o.view.peek); return o; };
+    let { ui, view, github } = await start();
+    for (const name of ["on_mouse_move", "on_scroll_wheel", "on_mouse_down", "on_right"]) { let stopped = 0; world.popup[name]({}, { ...cx, stop_propagation() { stopped++; } }); assert.equal(stopped, 1, name + " stays in the popup"); }
+    assert.ok(world.nowrap.includes("short") && world.nowrap.includes("x".repeat(999) + "…"), "a line never wraps in its row");
+    ui.find("zzz"); assert.equal(view.peek, null, "the search took the line away");
+    ({ ui, view, github } = await start());
+    github.answer = answer({ reviewThreads: page([thread("T9", "l", 1)]) }); await view.load(cx, true, true); assert.equal(view.peek, null, "a thread above moved the line");
+    ({ ui, view, github } = await start());
+    github.fail = { "pr view": { stderr: "no pull requests found" } }; await view.load(cx, true, false); github.fail = {}; await view.load(cx); assert.equal(view.peek, null, "gone with the pull request");
+    ({ ui, view, github } = await start());
+    github.diff = diff.replace("short", "other"); github.answer = answer({ reviewThreads: page([]), headRefOid: "new" }); await view.load(cx, true, true); assert.equal(view.peek, null, "a new diff closes it");
+    ({ ui, view } = await start()); await ui.command("down"); assert.equal(view.peek, null, "a command closes it");
+    ({ ui, view } = await start()); view.unpeek(cx); ui.over(4); view.scroll.at = 26; now += 2000; ui.wait(); assert.equal(view.peek, null, "another line is under the pointer now");
+    ({ ui, view, github } = await start());
+    github.view = { stdout: '{"number":8,"url":"https://github.com/o/r/pull/8"}' }; github.answer = answer({ number: 8, reviewThreads: page([]) }); github.fail = { "pr diff": { stderr: "diff too large" } };
+    await view.load(cx, true, false); assert.deepEqual([view.pr.number, view.diff.files.length], [8, 0], "not the diff of the last pull request");
+  } finally { Date.now = clock; }
 }
 { // gh is called no more than needed: the lookup and the diff are kept while nothing says they changed.
   const { ui, view, github } = await open();

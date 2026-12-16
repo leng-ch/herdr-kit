@@ -19,7 +19,9 @@ const STALE_MS = 120000;   // A pull request in the shown tab of an active windo
 const LOCAL_STALE_MS = 30000;
 const TICK_MS = 15000;
 const MAX_CARDS = 100;     // The conversation shows the newest entries.
-const MAX_LINE = 2000;     // A longer line of the diff is cut on screen.
+const MAX_LINE = 1000;     // A longer line of the diff is cut on screen. The popup of the line shows all of it.
+const PEEK_MS = 2000;      // The pointer rests this long on a line that does not fit, then the popup opens.
+const PEEK_HEAD = 30;      // The height of the header of that popup.
 const DRAG_CLICK_MS = 250;  // The click that Herdr sends at the end of a drag comes in less than this.
 const SCROLLBAR = 12;       // The part of the box of the diff where its scrollbars are.
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -54,12 +56,19 @@ const EVENTS = { COMMENT: "Submit the review", APPROVE: "Approve", REQUEST_CHANG
 const rowHeight = (size) => Math.ceil(size * 1.8);
 const charWidth = (size) => size * 0.64;
 // Text draws a tab as nothing: pad each to the next 4-column stop.
-const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
+const untab = (text) => {
+  const parts = text.split("\t"), last = parts.pop();
+  return parts.map((part) => part.padEnd(part.length - part.length % 4 + 4)).join("") + last;
+};
 // Code can hold a control character (an escape sequence in a test, a form feed): it shows as a dot.
 const printable = (text) => untab(text).replace(/\p{Cc}/gu, "·");
-const firstLine = (text) => text.trim().split("\n")[0].slice(0, 160);
+// The columns that a line takes on screen, with every tab at its full four.
+const columns = (text) => Math.min(text.length, MAX_LINE) + (text.includes("\t") ? 3 * (text.split("\t").length - 1) : 0);
+// A cut in the middle of an emoji leaves half of it, and Herdr throws on a text with that.
+const cut = (text, most) => text.slice(0, most).replace(/\p{Cs}$/u, "");
+const firstLine = (text) => cut(text.trim().split("\n")[0], 160);
 const when = (iso) => (iso ? iso.slice(0, 10) + " " + iso.slice(11, 16) : "");
-const quote = (text) => "“" + (text.length > 80 ? text.slice(0, 80) + "…" : text) + "”";
+const quote = (text) => "“" + (text.length > 80 ? cut(text, 80) + "…" : text) + "”";
 const machineOf = (terminal) => (terminal?.includes("/") ? terminal.split("/")[0] : null);
 
 // The pr pane that the person used last. A command ("pr.send", a key of keys.json) goes
@@ -95,6 +104,9 @@ export default class PullRequest extends View {
     this.drag = null;             // { key, moved }: the left button is down on a line of the diff
     this.dragEnd = 0;             // when the last drag ended: the click that ends it is not a click
     this.shift = false;           // Shift is down, as the last press or key change said
+    this.rest = null;             // { key, event, at }: the pointer is on this line since then
+    this.resting = false;         // the timer of the rest runs
+    this.peek = null;             // { key, text, label, top | bottom, max }: the popup with a whole line
     this.serial = 0;
     this.focus = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
@@ -251,7 +263,7 @@ export default class PullRequest extends View {
     this.phase = "empty";
     this.empty = { reason: EMPTY[reason] ? reason : "error", message };
     this.pr = null;
-    this.sel = this.picked = this.confirm = null;
+    this.sel = this.picked = this.confirm = this.rest = this.peek = null;
   }
 
   show({ pr, diff, diffMessage }) {
@@ -260,7 +272,7 @@ export default class PullRequest extends View {
     if (key !== this.draftKey) {
       this.draftKey = key;
       this.sel = this.picked = this.confirm = null;
-      this.diffText = null;
+      this.diffText = undefined; // Not null: null is a diff that GitHub refused, and it must replace the last one.
       this.open = new Set();
       this.view = pr.local ? "files" : "conversation";
     }
@@ -270,6 +282,7 @@ export default class PullRequest extends View {
       if (this.diff.files.length === 1) this.open.add(this.diff.files[0].path);
       this.digits = Math.max(3, String(this.diff.rows.reduce((most, row) => Math.max(most, row.new ?? 0, row.old ?? 0), 0)).length);
       if (this.sel?.kind === "lines") this.sel = null;
+      this.rest = this.peek = null;
     }
     if (pr.local) Object.assign(pr, { changedFiles: this.diff.files.length, additions: this.diff.files.reduce((sum, file) => sum + file.add, 0), deletions: this.diff.files.reduce((sum, file) => sum + file.del, 0) });
     this.pr = pr;
@@ -280,18 +293,21 @@ export default class PullRequest extends View {
   }
 
   relayout() {
-    this.full = layoutItems(this.diff, this.pr.threads, this.drafts);
+    // The search and the open files do not change the full layout, which is slow to make for
+    // a long diff. Its parts are replaced, never changed in place.
+    const made = [this.diff, this.pr.threads, this.drafts];
+    if (!this.made || made.some((part, index) => part !== this.made[index])) this.full = layoutItems(...(this.made = made));
     const words = this.query.split(/\s+/).filter(Boolean);
     const passes = (file) => (!this.only || file.status === this.only) && words.every((word) => file.path.toLowerCase().includes(word));
     this.layout = visibleLayout(this.full, this.diff, passes, (file) => this.open.has(file.path));
-    // The widest line on screen, in columns: enough room for it, with every tab at its full four.
-    const columns = (text) => Math.min(text.length, MAX_LINE) + (text.includes("\t") ? 3 * (text.split("\t").length - 1) : 0);
+    // The widest line on screen, in columns: enough room for it.
     this.longest = this.layout.items.reduce((most, row) => (isLine(row) ? Math.max(most, columns(row.text)) : most), 0);
     const sel = this.sel;
     const gone = sel && (sel.kind === "lines" ? !this.layout.at.has(sel.a) || !this.layout.at.has(sel.b)
       : sel.kind === "thread" ? !this.pr.threads.some((thread) => thread.id === sel.id)
       : sel.kind === "draft" ? !this.drafts.some((draft) => draft.id === sel.id)
       : sel.id !== "body" && !this.entries.some((entry) => entry.key === sel.id));
+    if (this.peek && this.layout.at.get(this.peek.key) !== this.peek.index) this.peek = null; // Its line moved or left.
     if (gone) this.sel = this.confirm = null; // A question about a thing that is gone goes with it.
   }
 
@@ -389,7 +405,8 @@ export default class PullRequest extends View {
 
   // The left button goes down on a line: a drag can start. The line is selected by the
   // click (clickItem), not here, so a press that does not move is one click.
-  press(event) {
+  press(event, cx) {
+    this.unpeek(cx);
     this.shift = Boolean(event.modifiers?.shift);
     this.drag = null;
     const item = this.layout.items[this.pointIndex(event, true) ?? -1];
@@ -426,6 +443,59 @@ export default class PullRequest extends View {
   release() {
     if (this.drag?.moved) this.dragEnd = Date.now();
     this.drag = null;
+  }
+
+  // ---- The whole text of a long line --------------------------------------------
+
+  gutter(size) { return Math.ceil(this.digits * charWidth(size)) + 4; }
+
+  // The pointer moves over the diff. One timer runs for a whole movement: each move only
+  // sets the time again, and the timer waits for what is left.
+  hover(event, cx) {
+    const item = event.pressed_button ? null : this.layout.items[this.pointIndex(event, true) ?? -1];
+    const key = item && isLine(item) ? itemKey(item) : null;
+    // A button that is down here went down in the popup (its scrollbar): a press on the diff closes it.
+    if (this.peek && (event.pressed_button || key === this.peek.key)) return;
+    this.unpeek(cx);
+    if (!key) return;
+    this.rest = { key, event, at: Date.now() };
+    if (!this.resting) this.waitRest(PEEK_MS, cx);
+  }
+
+  waitRest(ms, cx) {
+    this.resting = true;
+    cx.timer.after(ms, (cx) => {
+      this.resting = false;
+      if (!this.rest) return;
+      const left = PEEK_MS - (Date.now() - this.rest.at);
+      if (left > 0) this.waitRest(left, cx); else this.openPeek(cx);
+    });
+  }
+
+  // The popup touches its line, so the pointer can go into it: below, or above when there is more room.
+  openPeek(cx) {
+    const { key, event } = this.rest;
+    this.rest = null;
+    const index = this.pointIndex(event, true), item = this.layout.items[index ?? -1];
+    if (!item || itemKey(item) !== key) return; // The rows changed under the pointer.
+    const size = settings().font_size, zoom = settings().zoom ?? 1, row = rowHeight(size);
+    const width = event.bounds.width / zoom, height = event.bounds.height / zoom;
+    // Text cannot be measured here. ASCII has the width of the code font, and each other
+    // character counts as wide, in any language: some lines that just fit pass too.
+    const wide = item.text.slice(0, MAX_LINE).replace(/[\t -~]/g, "").length;
+    if (columns(item.text) * charWidth(size) + wide * (size - charWidth(size)) <= width - 2 * this.gutter(size) - 40) return;
+    const least = PEEK_HEAD + row + 14; // The header and one line of text.
+    const top = index * row - this.scroll.offset().y, under = height - top - row, below = under >= Math.max(least, Math.min(top, height * 0.4));
+    this.peek = { key, index, text: item.text, label: this.diff.files[item.file].path + " " + targetLabel({ side: item.kind === "del" ? "LEFT" : "RIGHT", line: item.new ?? item.old }),
+      ...(below ? { top: top + row } : { bottom: height - top }), max: Math.max(least, Math.min(below ? under : top, Math.max(120, height * 0.4))) };
+    cx.notify();
+  }
+
+  unpeek(cx) {
+    this.rest = null;
+    if (!this.peek) return;
+    this.peek = null;
+    cx.notify();
   }
 
   // Shows items[index] if it is not on screen.
@@ -628,6 +698,7 @@ export default class PullRequest extends View {
   // ---- Commands and keys ------------------------------------------------------
 
   act(command, cx) {
+    this.unpeek(cx);
     if (command === "focus") return this.focus.focus();
     if (command === "refresh") return this.refresh(cx);
     if (!this.pr || (this.pr.local && LOCAL_ONLY_OFF.has(command))) return;
@@ -659,6 +730,7 @@ export default class PullRequest extends View {
   key(event, cx) {
     this.touch(cx);
     if (event.key === "escape") {
+      if (this.peek) { this.unpeek(cx); return cx.stop_propagation(); }
       if (this.typing) this.focus.focus(); else this.select(null, cx);
       return cx.stop_propagation();
     }
@@ -808,7 +880,7 @@ export default class PullRequest extends View {
   }
 
   item(item, index, t, size, picked) {
-    const height = rowHeight(size), gutter = Math.ceil(this.digits * charWidth(size)) + 4;
+    const height = rowHeight(size), gutter = this.gutter(size);
     const on = picked && index >= picked[0] && index <= picked[1];
     const base = h_flex().w_full().h(height).flex_none().items_center();
     if (item.kind === "file") {
@@ -836,19 +908,19 @@ export default class PullRequest extends View {
         .when(Boolean(thread?.resolved), (el) => el.child(div().flex_none().text_color(t.dim).child("resolved")))
         .when(Boolean(thread?.outdated), (el) => el.child(div().flex_none().text_color(t.dim).child("outdated")));
     }
-    const text = item.text.length > MAX_LINE ? item.text.slice(0, MAX_LINE) + "…" : item.text;
+    const text = item.text.length > MAX_LINE ? cut(item.text, MAX_LINE) + "…" : item.text;
     return base.gap(8)
       .when(item.kind === "add", (el) => el.bg(t.ansi2 + "24")).when(item.kind === "del", (el) => el.bg(t.ansi1 + "24")).when(on, (el) => el.bg(t.selection))
       .child(div().w(gutter).flex_none().text_right().text_color(t.dim).child(item.old === undefined ? "" : String(item.old)))
       .child(div().w(gutter).flex_none().text_right().text_color(t.dim).child(item.new === undefined ? "" : String(item.new)))
       .child(div().w(8).flex_none().font_bold().text_color(item.kind === "add" ? t.ansi2 : t.ansi1).child(item.kind === "add" ? "+" : item.kind === "del" ? "−" : ""))
-      .child(div().flex_1().min_w(0).child(printable(text) || " "));
+      .child(div().flex_1().min_w(0).whitespace_nowrap().child(printable(text) || " "));
   }
 
   files(t) {
     const size = settings().font_size, items = this.layout.items;
     const picked = this.sel?.kind === "lines" ? this.range() : null;
-    const width = Math.max(300, this.longest * charWidth(size) + 2 * Math.ceil(this.digits * charWidth(size)) + 60);
+    const width = Math.max(300, this.longest * charWidth(size) + 2 * this.gutter(size) + 52);
     const total = this.diff.files.length, shown = this.layout.fileAt.length, anyOpen = this.layout.items.length > shown;
     const counts = this.diff.files.reduce((map, file) => map.set(file.status, (map.get(file.status) ?? 0) + 1), new Map());
     const only = (status) => {
@@ -874,7 +946,10 @@ export default class PullRequest extends View {
       .when(this.layout.unplaced.length > 0, (el) => el.child(this.lost(t)))
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
         .child(div().id("pr-diff-x").size_full().overflow_x_scrollbar()
-          .on_mouse_down("left", (event) => this.press(event))
+          .on_mouse_down("left", (event, cx) => this.press(event, cx))
+          .on_mouse_move((event, cx) => this.hover(event, cx))
+          .on_hover((inside, cx) => { if (!inside) this.unpeek(cx); })
+          .on_scroll_wheel((_e, cx) => this.unpeek(cx))
           .on_window_mouse_move((event, cx) => this.dragTo(event, cx))
           .on_window_mouse_up("left", () => this.release())
           .child(div().w_full().min_w(width).h_full().child(
@@ -885,7 +960,22 @@ export default class PullRequest extends View {
                 const item = items[this.layout.at.get(key)];
                 if (item?.kind === "file") this.fileMenu(this.diff.files[item.file].path, cx);
               }).size_full())))
-        .child(Scrollbar.vertical("pr-diff").viewport_from_layout().absolute().inset_0()));
+        .child(Scrollbar.vertical("pr-diff").viewport_from_layout().absolute().inset_0())
+        .when(Boolean(this.peek), (el) => el.child(this.peekBox(t))));
+  }
+
+  // It is over the diff and keeps its pointer events, so the rows below it do not get them.
+  peekBox(t) {
+    const peek = this.peek, id = "pr-peek-" + peek.key, stop = (_e, cx) => cx.stop_propagation();
+    return v_flex().id("pr-peek").absolute().left(8).right(SCROLLBAR + 2).when(peek.top !== undefined, (el) => el.top(peek.top)).when(peek.bottom !== undefined, (el) => el.bottom(peek.bottom))
+      .overflow_hidden().rounded(6).border_1().border_color(t.accent).bg(t.popover).shadow_lg()
+      .on_mouse_move(stop).on_scroll_wheel(stop).on_mouse_down("left", stop).on_mouse_down("right", stop)
+      .child(h_flex().flex_none().h(PEEK_HEAD).px(8).gap(8).items_center().border_b(1).border_color(t.border).text_size(11)
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(peek.label))
+        .child(this.button(t, "pr-peek-copy", "Copy", (cx) => { cx.write_to_clipboard(peek.text); this.unpeek(cx); })))
+      .child(div().relative()
+        .child(div().id(id).max_h(peek.max - PEEK_HEAD - 2).overflow_y_scroll().px(8).py(6).child(div().w_full().whitespace_normal().child(printable(peek.text))))
+        .child(Scrollbar.vertical(id).absolute().inset_0()));
   }
 
   // Drafts with no place in the diff now: each one can be opened, read, sent to the agent and deleted.

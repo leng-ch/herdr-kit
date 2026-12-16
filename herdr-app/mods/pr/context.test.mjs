@@ -1,9 +1,9 @@
 // Run: node ~/.config/herdr-app/mods/pr/context.test.mjs
 import assert from "node:assert/strict";
 import { parseDiff } from "./diff.js";
-import { sanitize, linesBlock, threadBlock, commentBlock, reviewBlock, descriptionBlock, draftBlock, textBlock, MAX_LENGTH } from "./context.js";
+import { sanitize, linesBlock, threadBlock, commentBlock, reviewBlock, descriptionBlock, draftBlock, textBlock, withMessage, MAX_LENGTH } from "./context.js";
 
-const pr = { repo: "o/r", number: 7, title: "Fix it", head: "fix", base: "main", author: "ann", body: "Why\n\nBecause." };
+const pr = { author: "ann", body: "Why\n\nBecause." };
 const diff = parseDiff("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n one\n-\ttwo\n+\tTWO\n three\ndiff --git a/b.go b/b.go\ndeleted file mode 100644\n--- a/b.go\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n");
 const ESC = String.fromCharCode(27), BEL = String.fromCharCode(7), ZWSP = String.fromCodePoint(0x200b), RLO = String.fromCodePoint(0x202e), LS = String.fromCodePoint(0x2028);
 
@@ -14,39 +14,41 @@ const ESC = String.fromCharCode(27), BEL = String.fromCharCode(7), ZWSP = String
   assert.equal(sanitize("a" + emoji + "b" + emoji[0] + "c" + emoji[1]), "a" + emoji + "bc", "a whole emoji stays; half of one goes");
   assert.equal(sanitize(null), "");
   assert.equal(sanitize(12), "12");
-  for (const block of [commentBlock(pr, { author: "x", body: hostile }), textBlock(pr, hostile), threadBlock(pr, { path: "p" + ESC, line: 1, comments: [{ author: "x" + ESC, body: hostile }] })]) {
+  for (const block of [commentBlock({ author: "x", body: hostile }), textBlock(hostile), threadBlock({ path: "p" + ESC, line: 1, comments: [{ author: "x" + ESC, body: hostile }] })]) {
     assert.equal(/[^\P{Cc}\n\t]|\p{Cf}/u.test(block), false);
   }
 }
-{ // Lines of one file, with the tab of the code kept.
-  assert.equal(linesBlock(pr, diff, diff.rows.slice(3, 5)), 'PR o/r#7 "Fix it" (fix → main)\nFile: a.go lines 2-2\n~~~diff\n-\ttwo\n+\tTWO\n~~~\n');
-  assert.equal(linesBlock(pr, diff, [diff.rows[3]]), 'PR o/r#7 "Fix it" (fix → main)\nFile: a.go old lines 2-2\n~~~diff\n-\ttwo\n~~~\n');
-}
-{ // Lines of two files, a header row alone, and a fence inside the code.
-  const block = linesBlock(pr, diff, diff.rows.slice(4));
-  assert.equal(block.split("File: ").length, 3);
-  assert.ok(block.includes("File: b.go old lines 1-1\n~~~diff\n@@ -1 +0,0 @@\n-gone\n~~~"));
-  assert.equal(linesBlock(pr, diff, [diff.rows[0]]), 'PR o/r#7 "Fix it" (fix → main)\nFile: a.go\n');
-  const fence = parseDiff("diff --git a/m.md b/m.md\n--- a/m.md\n+++ b/m.md\n@@ -0,0 +1 @@\n+~~~\n");
-  assert.ok(linesBlock(pr, fence, fence.rows).includes("~~~~diff\n@@ -0,0 +1 @@\n+~~~\n~~~~\n"));
+{ // Lines: only the place, with the numbers of the new version if there are any.
+  assert.equal(linesBlock(diff, diff.rows.slice(3, 5)), "> a.go:2\n");
+  assert.equal(linesBlock(diff, diff.rows.slice(2, 6)), "> a.go:1-3\n");
+  assert.equal(linesBlock(diff, [diff.rows[3]]), "> a.go:2 (old version)\n");
+  assert.equal(linesBlock(diff, [diff.rows[0]]), "> a.go\n", "a header row has no line");
+  assert.equal(linesBlock(diff, diff.rows.slice(4)), "> a.go:2-3\n> b.go:1 (old version)\n", "one line for each file");
 }
 { // Comments, threads, reviews, the description, a draft, selected text.
-  const thread = { path: "a.go", line: 2, resolved: false, outdated: false, comments: [{ author: "bob", body: "Why?" }, { author: "ann", body: "Because.", pending: true }] };
-  assert.equal(threadBlock(pr, thread), 'PR o/r#7 "Fix it" (fix → main)\nReview thread on a.go:2 (open):\n@bob:\nWhy?\n@ann (pending):\nBecause.\n');
-  assert.ok(threadBlock(pr, { ...thread, line: null, resolved: true }).includes("Review thread on a.go (resolved):"));
-  assert.ok(threadBlock(pr, { ...thread, outdated: true }).includes("(outdated)"));
-  assert.equal(commentBlock(pr, { author: "bob", body: "Hi" }), 'PR o/r#7 "Fix it" (fix → main)\nComment by @bob:\nHi\n');
-  assert.ok(reviewBlock(pr, { author: "bob", state: "CHANGES_REQUESTED", body: "No." }).includes("Review (changes requested) by @bob:\nNo.\n"));
-  assert.ok(descriptionBlock(pr).endsWith("Description by @ann:\nWhy\n\nBecause.\n"));
+  const thread = { path: "a.go", startLine: null, line: 2, side: "RIGHT", resolved: false, outdated: false, comments: [{ author: "bob", body: "Why?\n\nTell me." }, { author: "ann", body: "Because.", pending: true }] };
+  assert.equal(threadBlock(thread), "> a.go:2\n> @bob: Why?\n>\n> Tell me.\n> @ann (pending): Because.\n");
+  assert.ok(threadBlock({ ...thread, startLine: 1 }).startsWith("> a.go:1-2\n"));
+  assert.ok(threadBlock({ ...thread, side: "LEFT" }).startsWith("> a.go:2 (old version)\n"));
+  assert.ok(threadBlock({ ...thread, line: null, outdated: true }).startsWith("> a.go (outdated)\n"));
+  assert.equal(commentBlock({ author: "bob", body: "Hi" }), "> @bob: Hi\n");
+  assert.equal(reviewBlock({ author: "bob", state: "CHANGES_REQUESTED", body: "No." }), "> @bob (changes requested): No.\n");
+  assert.equal(descriptionBlock(pr), "> Description by @ann:\n> Why\n>\n> Because.\n");
   assert.ok(descriptionBlock({ ...pr, body: "" }).endsWith("(empty)\n"));
-  assert.ok(draftBlock(pr, { path: "a.go", side: "RIGHT", line: 3, startSide: "LEFT", startLine: 2, body: "Note" }).endsWith("My draft comment on a.go old L2-L3:\nNote\n"));
-  assert.equal(textBlock(pr, "some words"), 'PR o/r#7 "Fix it" (fix → main)\nSelected text:\n~~~\nsome words\n~~~\n');
+  assert.equal(draftBlock({ path: "a.go", side: "RIGHT", line: 3, startSide: "RIGHT", startLine: 2, body: "Note" }), "> a.go:2-3\nNote\n");
+  assert.equal(draftBlock({ path: "a.go", side: "RIGHT", line: 3, startSide: "LEFT", startLine: 2, body: "Note" }), "> a.go:3\nNote\n", "numbers of two versions are not one range");
+  assert.equal(textBlock("some words"), "> some words\n");
+}
+{ // What the person typed is after the block, also when the block is cut.
+  const block = commentBlock({ author: "bob", body: "x".repeat(MAX_LENGTH * 2) });
+  assert.equal(withMessage(block, "  Why?" + ESC + "\r\nTell me. "), block + "Why?\nTell me.\n");
+  assert.equal(withMessage("a\n", " \n"), "a\n");
 }
 { // A block that is too long is cut, and says so.
-  const long = commentBlock(pr, { author: "bob", body: "x".repeat(MAX_LENGTH * 2) });
+  const long = commentBlock({ author: "bob", body: "x".repeat(MAX_LENGTH * 2) });
   assert.ok(long.length < MAX_LENGTH + 100);
   assert.ok(long.endsWith("characters)\n"));
   const emoji = String.fromCodePoint(0x1f600);
-  for (let shift = 0; shift < 4; shift++) assert.equal(/\p{Cs}/u.test(commentBlock(pr, { author: "bob", body: "x".repeat(shift) + emoji.repeat(MAX_LENGTH) })), false, "the cut does not leave half an emoji");
+  for (let shift = 0; shift < 4; shift++) assert.equal(/\p{Cs}/u.test(commentBlock({ author: "bob", body: "x".repeat(shift) + emoji.repeat(MAX_LENGTH) })), false, "the cut does not leave half an emoji");
 }
 console.log("context: ok");

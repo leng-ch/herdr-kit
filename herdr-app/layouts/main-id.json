@@ -26,6 +26,16 @@
           "type": "column",
           "children": [
             {
+              "id": "queue",
+              "type": "block",
+              "content": {
+                "mod": "queue"
+              },
+              "size": {
+                "px": 38
+              }
+            },
+            {
               "id": "spaces",
               "type": "block",
               "content": {
@@ -176,6 +186,9 @@
       ],
       "resizable": false
     }
+  ],
+  "link_handlers": [
+    "viewer"
   ],
   "background": "canvas",
   "terminal_padding": [

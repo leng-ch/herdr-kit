@@ -52,6 +52,12 @@ export function createLocal(run) {
   }
 
   return {
+    // The text of one file of the folder. top is the folder of the repository.
+    async file(top, path, on) {
+      const result = await call("cat", ["--", path], { cwd: top, on });
+      return result.code === 0 ? { ok: true, text: result.stdout } : { ok: false, message: firstLine(result.stderr) || "The file is not readable." };
+    },
+
     async load(cwd, on) {
       const where = await git(["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"], { cwd, on });
       if (where.code !== 0) return { ok: false, reason: /not a git repository/i.test(where.stderr) ? "no-git" : "error", message: firstLine(where.stderr) || "git ended with code " + where.code };

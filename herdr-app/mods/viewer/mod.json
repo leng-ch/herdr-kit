@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "File viewer",
+  "focusable": true,
+  "link_handlers": [
+    {
+      "kind": "file",
+      "pattern": "."
+    }
+  ]
+}

@@ -102,8 +102,9 @@ mkdir -p "$CLAUDE"
 python3 - "$CLAUDE/settings.json" <<'PY'
 import json, os, shutil, sys, time
 path = sys.argv[1]
-script = '"${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods/briefing/brief.py"'
-wanted = {"Stop": "hook", "SessionStart": "reset"}
+mods = '"${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods/'
+wanted = [("Stop", "briefing/brief.py", "hook"), ("SessionStart", "briefing/brief.py", "reset"),
+          ("UserPromptSubmit", "pr/link.py", "prompt"), ("SessionStart", "pr/link.py", "start")]
 try:
     with open(path) as f:
         settings = json.load(f)
@@ -111,13 +112,13 @@ except FileNotFoundError:
     settings = {}
 hooks = settings.setdefault("hooks", {})
 added = []
-for event, mode in wanted.items():
+for event, script, mode in wanted:
     entries = hooks.setdefault(event, [])
-    if any("briefing/brief.py" in h.get("command", "") for entry in entries for h in entry.get("hooks", [])):
+    if any(script in h.get("command", "") for entry in entries for h in entry.get("hooks", [])):
         continue
-    command = f'[ -n "$HC_TERMINAL_ID" ] && python3 {script} {mode} || true'
+    command = f'[ -n "$HC_TERMINAL_ID" ] && python3 {mods}{script}" {mode} || true'
     entries.append({"hooks": [{"type": "command", "timeout": 5, "command": command}]})
-    added.append(event)
+    added.append(f"{event} ({script})")
 if not added:
     print("  already there")
 else:

@@ -4,14 +4,39 @@
 //
 // A call never throws: it resolves { ok: true, ... } or { ok: false, message }.
 
-const FIELDS = "id number title body url state isDraft author{login} headRefName baseRefName headRefOid reviewDecision additions deletions changedFiles viewerDidAuthor";
-const QUERY = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){" + FIELDS
+const FIELDS = "id number title body url state isDraft author{login} headRefName baseRefName headRefOid reviewDecision additions deletions changedFiles viewerDidAuthor mergeable mergeStateStatus";
+const WHO = "author{__typename login}", SAID = "id " + WHO + " body createdAt lastEditedAt isMinimized minimizedReason";
+const THREAD_COMMENT = SAID + " state diffHunk pullRequestReview{id}";
+const REVIEWER = "requestedReviewer{__typename ... on User{login} ... on Team{name} ... on Bot{login} ... on Mannequin{login}}";
+// The events of the pull request: type -> [its name in itemTypes, its fields besides the time and the actor].
+const EVENT_TYPES = {
+  HeadRefForcePushedEvent: "beforeCommit{abbreviatedOid} afterCommit{abbreviatedOid}", ReviewRequestedEvent: REVIEWER, ReviewRequestRemovedEvent: REVIEWER,
+  ReadyForReviewEvent: "", ConvertToDraftEvent: "", ReviewDismissedEvent: "dismissalMessage", MergedEvent: "mergeRefName commit{abbreviatedOid}", ClosedEvent: "", ReopenedEvent: "",
+  BaseRefChangedEvent: "previousRefName currentRefName", RenamedTitleEvent: "previousTitle currentTitle", LabeledEvent: "label{name}", UnlabeledEvent: "label{name}",
+  AssignedEvent: "assignee{... on User{login} ... on Bot{login}}", AutoMergeEnabledEvent: "", AutoMergeDisabledEvent: "", AddedToMergeQueueEvent: "", RemovedFromMergeQueueEvent: "",
+};
+const constant = (type) => type.replace(/\B(?=[A-Z])/g, "_").toUpperCase();
+
+// The lists of a pull request. Each comes in pages of 100: the first pages in one call, the
+// other ones only for a list that has them.
+const LISTS = {
+  comments: ["", SAID],
+  reviews: ["", "id " + WHO + " state body submittedAt"],
+  reviewThreads: ["", "id isResolved isOutdated path line startLine originalLine originalStartLine diffSide startDiffSide subjectType resolvedBy{login} viewerCanResolve viewerCanUnresolve viewerCanReply"
+    + " comments(first:50){pageInfo{hasNextPage endCursor} nodes{" + THREAD_COMMENT + "}}"],
+  timelineItems: [",itemTypes:[PULL_REQUEST_COMMIT," + Object.keys(EVENT_TYPES).map(constant).join(",") + "]", "__typename ... on Node{id} ... on PullRequestCommit{commit{abbreviatedOid messageHeadline committedDate author{name user{login}}}}"
+    + Object.entries(EVENT_TYPES).map(([type, fields]) => " ... on " + type + "{createdAt actor{login} " + fields + "}").join("")],
+};
+const list = (name, after = "") => " " + name + "(first:100" + after + LISTS[name][0] + "){pageInfo{hasNextPage endCursor} nodes{" + LISTS[name][1] + "}}";
+const MAX_MORE = 10; // The pages of one list after the first one.
+
+const QUERY = "query($owner:String!,$name:String!,$number:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$number){" + FIELDS
   + " commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
   + " pending:reviews(states:[PENDING],first:1){nodes{id}}"
-  + " comments(first:100){pageInfo{hasNextPage} nodes{id author{login} body createdAt}}"
-  + " reviews(first:100){pageInfo{hasNextPage} nodes{id author{login} state body submittedAt}}"
-  + " reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved isOutdated path line diffSide viewerCanResolve viewerCanUnresolve viewerCanReply"
-  + " comments(first:50){pageInfo{hasNextPage} nodes{id author{login} body createdAt state}}}}}}}";
+  + " reviewRequests(first:50){nodes{" + REVIEWER + "}} latestOpinionatedReviews(first:50){nodes{author{login} state}}"
+  + Object.keys(LISTS).map((name) => list(name)).join("") + "}}}";
+const pageQuery = (name) => "query($owner:String!,$name:String!,$number:Int!,$after:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){" + list(name, ",after:$after") + "}}}";
+const REPLIES_QUERY = "query($thread:ID!,$after:String!){node(id:$thread){... on PullRequestReviewThread{comments(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{" + THREAD_COMMENT + "}}}}}";
 
 const MUTATIONS = {
   comment: "mutation($subject:ID!,$body:String!){addComment(input:{subjectId:$subject,body:$body}){clientMutationId}}",
@@ -24,9 +49,51 @@ const MUTATIONS = {
 };
 
 const login = (author) => author?.login ?? "ghost";
+const said = (comment) => ({ id: comment.id, author: login(comment.author), bot: comment.author?.__typename === "Bot", body: comment.body ?? "", at: comment.createdAt,
+  edited: Boolean(comment.lastEditedAt), hidden: comment.isMinimized ? (comment.minimizedReason ?? "hidden").toLowerCase().replace("_", " ") : null });
+const reviewer = (who) => who?.login ?? who?.name ?? "someone";
+
+// One event of the pull request, in words. A commit is { commit: sha, text, at, author }.
+function event(node) {
+  if (node.__typename === "PullRequestCommit") {
+    const { commit } = node;
+    return { id: node.id, at: commit.committedDate, author: commit.author?.user?.login ?? commit.author?.name ?? "ghost", commit: commit.abbreviatedOid, text: commit.messageHeadline };
+  }
+  const text = {
+    HeadRefForcePushedEvent: () => "force-pushed the branch" + (node.beforeCommit && node.afterCommit ? " from " + node.beforeCommit.abbreviatedOid + " to " + node.afterCommit.abbreviatedOid : ""),
+    ReviewRequestedEvent: () => "asked " + reviewer(node.requestedReviewer) + " for a review",
+    ReviewRequestRemovedEvent: () => "removed the review request for " + reviewer(node.requestedReviewer),
+    ReadyForReviewEvent: () => "marked this as ready for review",
+    ConvertToDraftEvent: () => "made this a draft",
+    ReviewDismissedEvent: () => "dismissed a review" + (node.dismissalMessage ? ": " + node.dismissalMessage : ""),
+    MergedEvent: () => "merged this into " + node.mergeRefName + (node.commit ? " as " + node.commit.abbreviatedOid : ""),
+    ClosedEvent: () => "closed this",
+    ReopenedEvent: () => "opened this again",
+    BaseRefChangedEvent: () => "changed the base from " + node.previousRefName + " to " + node.currentRefName,
+    RenamedTitleEvent: () => "changed the title from “" + node.previousTitle + "” to “" + node.currentTitle + "”",
+    LabeledEvent: () => "added the label " + node.label?.name,
+    UnlabeledEvent: () => "removed the label " + node.label?.name,
+    AssignedEvent: () => "assigned " + (node.assignee?.login ?? "someone"),
+    AutoMergeEnabledEvent: () => "turned on auto-merge",
+    AutoMergeDisabledEvent: () => "turned off auto-merge",
+    AddedToMergeQueueEvent: () => "added this to the merge queue",
+    RemovedFromMergeQueueEvent: () => "removed this from the merge queue",
+  }[node.__typename];
+  return text ? { id: node.id, at: node.createdAt, author: login(node.actor), commit: null, text: text() } : null;
+}
+
+// Who must review and what each person said last: { name, state }, state null for a request with no answer.
+function reviewers(raw) {
+  const asked = (raw.reviewRequests?.nodes ?? []).map((node) => reviewer(node.requestedReviewer));
+  const told = (raw.latestOpinionatedReviews?.nodes ?? []).map((node) => ({ name: login(node.author), state: node.state }));
+  return [...told.filter((one) => !asked.includes(one.name)), ...asked.map((name) => ({ name, state: null }))];
+}
 
 // A body as GitHub can take it: gh cannot pass a NUL, and no comment needs a control character.
 const clean = (body) => String(body ?? "").replace(/[^\P{Cc}\n\t]/gu, "");
+
+// The name of a pull request in the shared storage. GitHub does not look at the case of a name.
+export const prKey = (where) => (where.host + "/" + where.owner + "/" + where.name).toLowerCase() + "#" + where.number;
 
 // What the diff of a pull request depends on. While it is the same, the diff is the same.
 export const diffKey = (pr) => pr.headOid + "\n" + pr.base;
@@ -39,14 +106,22 @@ export function normalize(data, where) {
   const threads = raw.reviewThreads.nodes.filter((thread) => thread.comments.nodes.length).map((thread) => ({
     id: thread.id,
     path: thread.path,
+    // null: the code of the thread changed, or the thread is about the whole file.
     line: thread.line ?? null,
+    startLine: thread.startLine ?? null,
+    wasLine: thread.originalLine ?? null,
+    wasStart: thread.originalStartLine ?? null,
     side: thread.diffSide ?? "RIGHT",
+    onFile: thread.subjectType === "FILE",
+    resolvedBy: thread.resolvedBy?.login ?? null,
+    review: thread.comments.nodes[0].pullRequestReview?.id ?? null,
+    hunk: thread.comments.nodes[0].diffHunk ?? "",
     resolved: thread.isResolved,
     outdated: thread.isOutdated,
     canResolve: thread.viewerCanResolve,
     canUnresolve: thread.viewerCanUnresolve,
     canReply: thread.viewerCanReply,
-    comments: thread.comments.nodes.map((comment) => ({ id: comment.id, author: login(comment.author), body: comment.body, at: comment.createdAt, pending: comment.state === "PENDING" })),
+    comments: thread.comments.nodes.map((comment) => ({ ...said(comment), pending: comment.state === "PENDING" })),
   }));
   return {
     ...where,
@@ -67,12 +142,17 @@ export function normalize(data, where) {
     deletions: raw.deletions,
     changedFiles: raw.changedFiles,
     mine: raw.viewerDidAuthor,
+    viewer: data.viewer?.login ?? null,
     pendingReviewId: raw.pending.nodes[0]?.id ?? null,
-    comments: raw.comments.nodes.map((comment) => ({ id: comment.id, author: login(comment.author), body: comment.body, at: comment.createdAt })),
-    reviews: raw.reviews.nodes.filter((review) => review.state !== "PENDING").map((review) => ({ id: review.id, author: login(review.author), state: review.state, body: review.body ?? "", at: review.submittedAt ?? "" })),
+    mergeable: raw.mergeable ?? null,
+    mergeState: raw.mergeStateStatus ?? null,
+    reviewers: reviewers(raw),
+    comments: raw.comments.nodes.map(said),
+    reviews: raw.reviews.nodes.filter((review) => review.state !== "PENDING").map((review) => ({ id: review.id, author: login(review.author), bot: review.author?.__typename === "Bot", state: review.state, body: review.body ?? "", at: review.submittedAt ?? "" })),
     threads,
-    // GitHub gave one page only: the view says that more exists.
-    more: raw.comments.pageInfo.hasNextPage || raw.reviews.pageInfo.hasNextPage || raw.reviewThreads.pageInfo.hasNextPage || raw.reviewThreads.nodes.some((thread) => thread.comments.pageInfo.hasNextPage),
+    events: (raw.timelineItems?.nodes ?? []).map(event).filter(Boolean),
+    // A page did not come, or there are too many of them: the view says that more exists.
+    more: Object.keys(LISTS).some((name) => raw[name]?.pageInfo.hasNextPage) || raw.reviewThreads.nodes.some((thread) => thread.comments.pageInfo.hasNextPage),
   };
 }
 
@@ -138,7 +218,41 @@ export function createGithub(run) {
     return result.code !== 0 && /unknown flag/i.test(result.stderr) ? gh(args, options) : result;
   }
 
+  // Reads the pages after the first one into page, until the last one. read(after) asks for the
+  // next page. A page that fails leaves hasNextPage true: what came before it stays usable.
+  async function drain(page, read) {
+    for (let count = 0; count < MAX_MORE && page.pageInfo.hasNextPage && page.pageInfo.endCursor; count++) {
+      const next = await read(page.pageInfo.endCursor);
+      if (!next) return;
+      page.nodes.push(...next.nodes);
+      page.pageInfo = next.pageInfo;
+    }
+  }
+
+  async function readAll(raw, where, options) {
+    await Promise.all(Object.keys(LISTS).filter((name) => raw[name]).map((name) => drain(raw[name], async (after) => {
+      const answer = await graphql(where, pageQuery(name), { owner: where.owner, name: where.name, after }, { number: where.number }, options);
+      return answer.ok ? answer.data?.repository?.pullRequest?.[name] : null;
+    })));
+    await Promise.all(raw.reviewThreads.nodes.map((thread) => drain(thread.comments, async (after) => {
+      const answer = await graphql(where, REPLIES_QUERY, { thread: thread.id, after }, {}, options);
+      return answer.ok ? answer.data?.node?.comments : null;
+    })));
+  }
+
+  // The text of one file, as it is in the last commit of the pull request. gh refuses an escape
+  // character here too (see diff).
+  async function file(pr, path, options) {
+    const args = ["api", ...host(pr), "-H", "Accept: application/vnd.github.raw", "repos/" + pr.owner + "/" + pr.name + "/contents/" + path.split("/").map(encodeURIComponent).join("/") + "?ref=" + pr.headOid];
+    let result = await gh([...args, "--allow-escape-sequences"], options);
+    if (result.code !== 0 && /unknown flag/i.test(result.stderr)) result = await gh(args, options);
+    return result.code === 0 ? { ok: true, text: result.stdout } : failure(result);
+  }
+
   return {
+    graphql,
+    file,
+
     // The pull request of the branch that is checked out in cwd.
     async resolve(cwd, on) {
       const result = await gh(["pr", "view", "--json", "number,url"], { cwd, on });
@@ -157,6 +271,8 @@ export function createGithub(run) {
       const first = known ? null : diff(where, options);
       const [answer, fresh] = await Promise.all([query, first]);
       if (!answer.ok) return answer;
+      const raw = answer.data?.repository?.pullRequest;
+      if (raw) await readAll(raw, where, options);
       const pr = normalize(answer.data, where);
       if (!pr) return { ok: false, reason: "no-pr", message: "GitHub has no pull request " + where.owner + "/" + where.name + "#" + where.number + "." };
       if (known && known.key === diffKey(pr)) return { ok: true, pr, diff: known.diff, diffMessage: null };

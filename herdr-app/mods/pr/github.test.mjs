@@ -1,6 +1,6 @@
 // Run: node ~/.config/herdr-app/mods/pr/github.test.mjs
 import assert from "node:assert/strict";
-import { createGithub, normalize, parseUrl, failure, diffKey } from "./github.js";
+import { createGithub, normalize, parseUrl, failure, diffKey, prKey } from "./github.js";
 
 // A gh that answers from a list and keeps what it was asked.
 function fake(answers) {
@@ -39,14 +39,64 @@ const raw = (extra = {}) => ({
   assert.equal(pr.body, "");
   assert.equal(pr.checks, null);
   assert.equal(pr.pendingReviewId, null);
-  assert.deepEqual(pr.reviews, [{ id: "V2", author: "ghost", state: "APPROVED", body: "", at: "2026-01-02" }], "a pending review is not in the conversation");
+  assert.deepEqual(pr.reviews, [{ id: "V2", author: "ghost", bot: false, state: "APPROVED", body: "", at: "2026-01-02" }], "a pending review is not in the conversation");
   assert.equal(pr.threads.length, 1, "a thread with no comment is left out");
-  assert.deepEqual(pr.threads[0], { id: "T1", path: "a", line: null, side: "LEFT", resolved: false, outdated: true, canResolve: true, canUnresolve: false, canReply: true, comments: [{ id: "RC1", author: "bob", body: "x", at: "2026-01-03", pending: true }] });
+  assert.deepEqual(pr.threads[0], { id: "T1", path: "a", line: null, startLine: null, wasLine: null, wasStart: null, side: "LEFT", onFile: false, resolvedBy: null, review: null, hunk: "", resolved: false, outdated: true, canResolve: true, canUnresolve: false, canReply: true,
+    comments: [{ id: "RC1", author: "bob", bot: false, body: "x", at: "2026-01-03", edited: false, hidden: null, pending: true }] });
   assert.equal(pr.more, false);
   assert.equal(normalize(raw({ comments: { pageInfo: { hasNextPage: true }, nodes: [] } }), where).more, true);
   assert.equal(normalize(raw({ state: "MERGED", isDraft: false, pending: { nodes: [{ id: "V9" }] }, commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] } }), where).checks, "FAILURE");
   assert.equal(normalize({ repository: { pullRequest: null } }, where), null);
   assert.equal(normalize(null, where), null);
+}
+{ // What GitHub says about the thread, its comments, the reviewers and the events.
+  const pr = normalize(raw({
+    mergeable: "MERGEABLE", mergeStateStatus: "BLOCKED",
+    reviewRequests: { nodes: [{ requestedReviewer: { login: "ann" } }, { requestedReviewer: { name: "core" } }, { requestedReviewer: null }] },
+    latestOpinionatedReviews: { nodes: [{ author: { login: "ann" }, state: "APPROVED" }, { author: { login: "bob" }, state: "CHANGES_REQUESTED" }] },
+    reviewThreads: page([{ id: "T1", path: "a", line: 9, startLine: 7, originalLine: 5, originalStartLine: 3, subjectType: "FILE", isResolved: true, resolvedBy: { login: "ann" },
+      comments: page([{ id: "R1", author: { __typename: "Bot", login: "ci" }, body: "x", createdAt: "t", lastEditedAt: "t2", isMinimized: true, minimizedReason: "OFF_TOPIC", diffHunk: "@@\n+x", pullRequestReview: { id: "V2" } }]) }]),
+    timelineItems: page([{ __typename: "PullRequestCommit", id: "E1", commit: { abbreviatedOid: "abc", messageHeadline: "Fix", committedDate: "t", author: { name: "Ann", user: null } } },
+      { __typename: "HeadRefForcePushedEvent", id: "E2", createdAt: "t", actor: null, beforeCommit: null, afterCommit: { abbreviatedOid: "def" } }, { __typename: "ReviewRequestedEvent", id: "E3", createdAt: "t", actor: { login: "bob" }, requestedReviewer: null }, { __typename: "NewThing", id: "E4" }]),
+  }), where);
+  assert.deepEqual([pr.mergeable, pr.mergeState], ["MERGEABLE", "BLOCKED"]);
+  assert.deepEqual(pr.reviewers, [{ name: "bob", state: "CHANGES_REQUESTED" }, { name: "ann", state: null }, { name: "core", state: null }, { name: "someone", state: null }], "a person who is asked again did not answer yet");
+  const [thread] = pr.threads;
+  assert.deepEqual([thread.line, thread.startLine, thread.wasLine, thread.wasStart, thread.onFile, thread.resolvedBy, thread.review, thread.hunk], [9, 7, 5, 3, true, "ann", "V2", "@@\n+x"]);
+  assert.deepEqual([thread.comments[0].bot, thread.comments[0].edited, thread.comments[0].hidden], [true, true, "off topic"]);
+  assert.deepEqual(pr.events.map(({ author, commit, text }) => [author, commit, text]), [["Ann", "abc", "Fix"], ["ghost", null, "force-pushed the branch"], ["bob", null, "asked someone for a review"]], "a type that is not known is left out");
+}
+{ // Every page is read. A page that fails keeps what came before it, and says that more exists.
+  const part = (nodes, endCursor = null) => ({ pageInfo: { hasNextPage: Boolean(endCursor), endCursor }, nodes });
+  const say = (id) => ({ id, author: null, body: id, createdAt: "2026-01-01" });
+  const first = () => raw({ comments: part([say("C1")], "c1"), reviewThreads: part([{ id: "T1", path: "a", line: 1, comments: part([say("R1")], "r1") }], "t1") });
+  const answerTo = (broken) => async (args) => {
+    const query = args.find((arg) => arg.startsWith("query=")) ?? "", after = args.find((arg) => arg.startsWith("after="))?.slice(6), give = (value) => ({ code: 0, stderr: "", stdout: JSON.stringify({ data: value }) });
+    if (!query) return { code: 0, stdout: "", stderr: "" };
+    if (!after) return give(first());
+    if (after === broken) return { code: 1, stdout: "", stderr: "gh: boom" };
+    if (query.includes("node(id:$thread)")) return give({ node: { comments: part([say(after + "+")]) } });
+    const name = query.includes(" comments(first:100,after") ? "comments" : "reviewThreads";
+    const pages = { c1: part([say("C2")], "c2"), c2: part([say("C3")]), t1: part([{ id: "T2", path: "a", line: 1, comments: part([say("R9")]) }]) };
+    return give({ repository: { pullRequest: { [name]: pages[after] } } });
+  };
+  const all = (await createGithub(answerTo(null)).load(where)).pr;
+  assert.deepEqual([all.comments.map((one) => one.id), all.threads.map((one) => one.comments.length), all.more], [["C1", "C2", "C3"], [2, 1], false]);
+  const some = (await createGithub(answerTo("c2")).load(where)).pr;
+  assert.deepEqual([some.comments.length, some.threads.length, some.more], [2, 2, true]);
+  const endless = async (args) => (args[0] === "pr" ? { code: 0, stdout: "", stderr: "" } : { code: 0, stderr: "", stdout: JSON.stringify({ data: raw({ comments: part([say("C")], "again") }) }) });
+  assert.equal((await createGithub(endless).load(where)).pr.comments.length, 11, "the reads end");
+}
+{ // The person that gh is signed in as, the key of a pull request, and a query of a feature.
+  assert.equal(normalize(raw(), where).viewer, "me");
+  assert.equal(normalize({ ...raw(), viewer: null }, where).viewer, null);
+  assert.equal(prKey({ host: "GitHub.com", owner: "Acme", name: "Ledger", number: 9 }), "github.com/acme/ledger#9");
+  assert.equal(prKey(normalize(raw(), where)), "github.com/o/r#7");
+  const { github, calls } = fake([data({ a: 1 }), data(raw()), {}]);
+  assert.deepEqual(await github.graphql(where, "query{a}", { owner: "@o" }, { number: 7 }, { on: null }), { ok: true, data: { a: 1 } });
+  assert.deepEqual(calls[0], { args: ["api", "graphql", "-f", "query=query{a}", "-f", "owner=@o", "-F", "number=7"], options: { on: null } });
+  await github.load(where);
+  assert.ok(field(calls[1], "query").includes("{viewer{login} repository("));
 }
 { // URLs.
   assert.deepEqual(parseUrl("https://github.com/o/r/pull/12"), { host: "github.com", owner: "o", name: "r", number: 12 });

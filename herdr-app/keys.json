@@ -39,6 +39,7 @@
     "cmd-shift-b": "mod.open:briefing",
     "cmd-shift-r": "pane-id.pr",
     "cmd-shift-e": "pane-id.session",
+    "cmd-shift-o": "mod.open:queue",
     "cmd-=": "app.zoom_in",
     "cmd-+": "app.zoom_in",
     "cmd--": "app.zoom_out",
@@ -74,5 +75,12 @@
     "cmd-left": "send:\u0001",
     "cmd-right": "send:\u0005",
     "cmd-backspace": "send:\u0015"
+  },
+  "mod:viewer": {
+    "f12": "viewer.definition",
+    "shift-f12": "viewer.references",
+    "cmd-shift-f": "viewer.search",
+    "cmd-p": "viewer.files",
+    "ctrl--": "viewer.back"
   }
 }

@@ -8,7 +8,7 @@ import { rowsWith } from "./expand.js";
 const lineKey = (path, side, line) => path + "\n" + side + "\n" + line;
 
 const KEYS = {
-  thread: (item) => "t" + item.thread.id, comment: (item) => "s" + item.comment.id, earlier: (item) => "e" + item.thread.id, actions: (item) => "a" + item.thread.id, reply: (item) => "w" + item.thread.id,
+  thread: (item) => "t" + item.thread.id, comment: (item) => "s" + item.comment.id, earlier: (item) => "e" + item.thread.id, replies: (item) => "p" + item.thread.id, actions: (item) => "a" + item.thread.id, reply: (item) => "w" + item.thread.id,
   draft: (item) => "d" + item.draft.id, bar: (item) => "b" + item.file, more: (item) => "m" + item.file,
 };
 export const itemKey = (item) => KEYS[item.kind]?.(item) ?? "r" + item.n;
@@ -86,14 +86,27 @@ export function layoutItems(diff, threads, drafts, grown = null) {
 
 const LONG = 5; // A thread with more comments than this shows its first one and its last two.
 
-// The rows below the header of a thread that is shown.
-export function cardRows(thread, { all = false, replying = false } = {}) {
-  const rows = thread.comments.map((comment) => ({ kind: "comment", thread, comment }));
-  if (!all && rows.length > LONG) {
-    const middle = rows.splice(1, rows.length - 3);
-    rows.splice(1, 0, { kind: "earlier", thread, count: middle.length });
+// The rows below the header of a thread that is shown: the main comment, a row that closes and opens
+// the replies, the replies, and the reply box or the actions. under: the row is in the block of the
+// replies. first: the first one of that block, which has no line above it.
+export function cardRows(thread, { all = false, replying = false, closed = false } = {}) {
+  const [main, ...replies] = thread.comments.map((comment) => ({ kind: "comment", thread, comment }));
+  const rows = main ? [main] : [], shut = closed && replies.length > 0, under = shut ? [] : replies;
+  if (replies.length) rows.push({ kind: "replies", thread, closed: shut });
+  if (!all && 1 + under.length > LONG) {
+    const middle = under.splice(0, under.length - 2);
+    under.unshift({ kind: "earlier", thread, count: middle.length });
   }
-  return [...rows, { kind: replying ? "reply" : "actions", thread }];
+  const box = replying && !shut;
+  if (box) under.push({ kind: "reply", thread });
+  rows.push(...under.map((row, index) => ({ ...row, under: true, first: index === 0 })));
+  return box ? rows : [...rows, { kind: "actions", thread }];
+}
+
+// "3 replies · last reply by bob"
+export function repliesText(thread) {
+  const count = thread.comments.length - 1;
+  return count + (count === 1 ? " reply" : " replies") + " · last reply by " + thread.comments[count].author;
 }
 
 // The part of a layout that is on screen: the header of each file that passes isShown, and

@@ -4,12 +4,23 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 
+process.env.TZ = "Asia/Singapore"; // The dates on screen are in the time zone of this computer.
+
 const harness = new URL("./harness.mjs", import.meta.url).href;
 registerHooks({ resolve: (specifier, context, next) => (["gpui-kit", "gpui-base", "herdr"].includes(specifier) ? { url: harness, shortCircuit: true } : next(specifier, context)) });
 const { world, reset, mount, settle, cx, div, shared, setShared } = await import("./harness.mjs");
 const { default: PullRequest } = await import("./main.js");
 const { features } = await import("./features.js");
 const cards = await import("./cards.js");
+
+{ // A date has the local time and its offset, also when the day or the sign changes.
+  const at = (zone, iso) => { process.env.TZ = zone; const text = cards.when(iso); process.env.TZ = "Asia/Singapore"; return text; };
+  assert.equal(at("Asia/Singapore", "2026-12-16T18:05:09Z"), "17-Dec-2026 02:05:09+0800");
+  assert.equal(at("America/St_Johns", "2026-01-01T02:00:00Z"), "31-Dec-2025 22:30:00-0330");
+  assert.equal(at("America/New_York", "2026-07-01T12:00:00Z"), "01-Jul-2026 08:00:00-0400", "summer time");
+  assert.equal(at("UTC", "2026-01-05T08:00:00+08:00"), "05-Jan-2026 00:00:00+0000");
+  for (const none of [null, undefined, "", "soon"]) assert.equal(cards.when(none), "");
+}
 
 const DIFF = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n@@ -10,2 +10,3 @@\n ten\n+new\n eleven\ndiff --git a/b.txt b/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+b\n";
 // rows: r0 file a.txt, r1 hunk, r2 ctx 1, r3 del 2, r4 add 2, r5 ctx 3, r6 hunk, r7 ctx 10, r8 add 11, r9 ctx 12, r10 file b.txt, r11 hunk, r12 add 1
@@ -66,7 +77,7 @@ async function open(state, extra) {
   assert.deepEqual(world.calls[0], { command: "gh", args: ["pr", "view", "--json", "number,url"], options: { cwd: "/repo", on: null } });
   assert.equal(view.phase, "ready");
   const conversation = ui.draw();
-  for (const text of ["#7 Fix it", "Open", "Review required", "Checks pass", "Conversation 7", "Files 2", "The **why**.", "Looks fine.", "Please fix.", "requested changes · 2026-01-04 09:00", "zzz.txt:1", "fix → main · @ann"]) assert.ok(conversation.includes(text), text);
+  for (const text of ["#7 Fix it", "Open", "Review required", "Checks pass", "Conversation 7", "Files 2", "The **why**.", "Looks fine.", "Please fix.", "requested changes · 04-Jan-2026 17:00:00+0800", "zzz.txt:1", "fix → main · @ann"]) assert.ok(conversation.includes(text), text);
   const files = await ui.click("pr-tab-files");
   for (const text of ["a.txt", "Why T1?", "Line 2", "Hide comments", "1 on older code", "Show 1 hidden", "TWO", "@@ -10,2 +10,3 @@"]) assert.ok(files.includes(text), text);
   assert.equal(files.includes("Why T4?"), false, "a thread on a file outside the diff is in the conversation only");
@@ -1462,6 +1473,71 @@ const finding = (id, extra = {}) => ({ id, path: "a.txt", side: "RIGHT", line: 2
   // A narrow pane gives the text less room: it is measured again.
   world.sizes.get("pr-root")({ width: 380, height: 700 }, cx); ui.draw();
   assert.ok([...world.sizes.keys()].some((id) => id?.startsWith("pr-measure-")));
+}
+// A thread with a main comment and this many replies, the last one by "ann".
+const talk = (count, body = (index) => "reply " + index) => thread("T1", "a.txt", 2, { comments: page(Array.from({ length: count + 1 }, (_, index) => ({ id: "R" + index, author: { login: index === count ? "ann" : "bob" }, body: index ? body(index) : "The main comment", createdAt: "2026-01-03T10:00:00Z" }))) });
+const rowsOfCard = (view) => view.layout.items.filter((item) => item.thread && item.kind !== "thread").map((item) => item.kind + (item.under ? (item.first ? "*" : "+") : "")).join(" ");
+for (const [count, rows, closedText] of [[0, "comment actions", null], [1, "comment replies comment* actions", "▸ 1 reply · last reply by ann"], [3, "comment replies comment* comment+ comment+ actions", "▸ 3 replies · last reply by ann"]]) {
+  // 0, 1 and 3 replies, in the code: collapse, then expand. * is the first row of the block, + the others.
+  const { ui, view, github } = await open({ answer: answer({ reviewThreads: page([talk(count)]) }) });
+  let text = await ui.click("pr-tab-files");
+  assert.equal(rowsOfCard(view), rows);
+  assert.equal(text.includes("▾ Collapse replies"), count > 0);
+  await ui.press_button("aT1", "reply"); ui.answer("Not sent yet");
+  assert.equal(rowsOfCard(view), rows.replace("actions", count ? "reply+" : "reply*"), "the box is the last row of the block");
+  if (count) {
+    text = await ui.item("pT1");
+    assert.ok(text.includes(closedText) && text.includes("The main comment") && !text.includes("reply 1"), closedText);
+    assert.equal(rowsOfCard(view), "comment replies actions", "the replies and the box are hidden, the actions stay");
+    await ui.click("pr-refresh");
+    assert.equal(rowsOfCard(view), "comment replies actions", "Refresh keeps them closed");
+    text = await ui.item("pT1");
+    assert.ok(text.includes("▾ Collapse replies") && text.includes("reply 1"));
+    assert.deepEqual([rowsOfCard(view), view.replyInput.value()], [rows.replace("actions", "reply+"), "Not sent yet"], "the box comes back with its text");
+    // Reply on a thread that is collapsed opens it.
+    await ui.item("pT1"); await ui.press_button("aT1", "reply");
+    assert.deepEqual([rowsOfCard(view), view.replyInput.value()], [rows.replace("actions", "reply+"), "Not sent yet"]);
+  }
+  // The same thread in the conversation, with the same state.
+  text = await ui.click("pr-tab-conversation");
+  assert.deepEqual([ui.has("pr-replies-T1"), ui.has("pr-post-T1"), text.includes("▾ Collapse replies")], [count > 0, true, count > 0]);
+  if (count) {
+    text = await ui.click("pr-replies-T1");
+    assert.ok(text.includes(closedText) && !text.includes("reply 1") && text.includes("The main comment"));
+    assert.deepEqual([ui.has("pr-post-T1"), ui.has("pr-reply-T1")], [false, true]);
+    text = await ui.click("pr-replies-T1");
+    assert.ok(text.includes("reply 1") && ui.has("pr-post-T1"));
+  }
+  assert.deepEqual(github.mutations, [], "nothing of this goes to GitHub");
+}
+{ // A long reply wraps to the right of the line: its text is measured with the width of that place.
+  const { ui, view } = await open({ answer: answer({ reviewThreads: page([talk(2, (index) => (index === 1 ? "long words ".repeat(80) : "short"))]) }) });
+  await ui.click("pr-tab-files");
+  const high = (key) => { const index = view.layout.at.get(key); return view.tops[index + 1] - view.tops[index]; };
+  assert.ok(high("sR1") > 4 * high("sR2"), "the guess before it is measured is for more than one line");
+  for (const width of [900, 380, 230]) {
+    world.sizes.get("pr-root")({ width, height: 700 }, cx);
+    const box = cards.cardBox(view, 13);
+    assert.equal(box.body - box.under, 24 + 2 + 12 - 10, "24 px, the line, 12 px, in place of the 10 px of the main comment");
+    assert.ok(box.left + box.width <= width && box.under > 100, "the card fits the pane");
+    ui.draw();
+    const ids = [...world.sizes.keys()].filter((id) => id?.startsWith("pr-measure-"));
+    assert.deepEqual(ids.map((id) => Number(id.split("-").at(-1))), [box.body, box.under, box.under]);
+    await ui.measured(90);
+    assert.deepEqual([high("sR0"), high("sR1")], [24 + 90 + 8, 6 + 24 + (width === 230 ? 18 : 0) + 90 + 8], "a narrow pane has the date below the name");
+    // No button leaves the card, and the box has the height for all of them.
+    await ui.press_button("aT1", "reply");
+    const index = view.layout.at.get("wT1"), buttons = cards.buttonsOf(view, view.layout.items[index], box);
+    for (const button of buttons) assert.ok(button.x >= box.left + 39 && button.x + button.w <= box.left + box.width - 10 && button.y + button.h < high("wT1") - 8, button.id + " at " + width);
+    assert.equal(new Set(buttons.map((button) => button.y)).size, width === 230 ? 2 : 1, "a narrow pane has two lines of buttons");
+    await ui.press_button("wT1", "cancel");
+    assert.equal(view.replying, null);
+  }
+}
+{ // All replies have the same indent: GitHub gives a flat list, and a name with half an emoji does not break the row.
+  const { ui } = await open({ answer: answer({ reviewThreads: page([thread("T1", "a.txt", 2, { comments: page([{ id: "A", author: { login: "bob" }, body: "x", createdAt: "2026-01-03T10:00:00Z" }, { id: "B", author: null, body: "", createdAt: "2026-01-03T10:00:00Z" }]) })]) }) });
+  await ui.click("pr-tab-files");
+  assert.ok((await ui.item("pT1")).includes("▸ 1 reply · last reply by "));
 }
 { // A long thread hides its middle until a click.
   const many = thread("T1", "a.txt", 2, { comments: page(Array.from({ length: 8 }, (_, index) => ({ id: "R" + index, author: { login: "bob" }, body: "say " + index, createdAt: "2026-01-03T10:00:00Z" }))) });

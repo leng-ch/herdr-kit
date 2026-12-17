@@ -34,6 +34,7 @@ function attach(state, kid) {
   if (typeof kid === "string") { if (/\p{Cs}/u.test(kid)) throw new Error("child() got half of an emoji"); return state.texts.push(kid); }
   const inner = states.get(kid);
   if (!inner) throw new Error("child() needs an element or a string, not " + String(kid));
+  inner.placed = true;
   state.kids.push(inner);
 }
 
@@ -43,6 +44,7 @@ function element(seed = {}) {
     get(_target, name) {
       if (name === "then") return undefined;
       return (...args) => {
+        if (state.placed) throw new Error(name + "() on an element that is in another one already"); // Herdr does not draw the view.
         if (COLOURS.has(name) && !/^#/.test(args[0])) throw new Error(name + "() needs a colour, not " + String(args[0])); // Herdr does not draw the view.
         if (name === "id") state.id = args[0];
         else if (HANDLERS.has(name)) state.handlers[name] = args[0];

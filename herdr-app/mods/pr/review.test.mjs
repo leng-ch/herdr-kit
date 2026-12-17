@@ -86,10 +86,10 @@ const draft = (id, path, line, side = "RIGHT", text) => ({ id, path, line, side,
 }
 { // The rows of a card: a long thread hides its middle, and the reply box takes the place of the buttons.
   const long = { id: 1, comments: Array.from({ length: 9 }, (_, index) => ({ id: "c" + index })) };
-  assert.deepEqual(cardRows(long).map(itemKey), ["sc0", "e1", "sc7", "sc8", "a1"]);
-  assert.equal(cardRows(long)[1].count, 6);
-  assert.equal(cardRows(long, { all: true }).length, 10);
-  assert.equal(cardRows({ id: 1, comments: long.comments.slice(0, 5) }, { replying: true }).map((row) => row.kind).join(" "), "comment comment comment comment comment reply");
+  assert.deepEqual(cardRows(long).map(itemKey), ["sc0", "p1", "e1", "sc7", "sc8", "a1"]);
+  assert.equal(cardRows(long)[2].count, 6);
+  assert.equal(cardRows(long, { all: true }).length, 11);
+  assert.equal(cardRows({ id: 1, comments: long.comments.slice(0, 5) }, { replying: true }).map((row) => row.kind).join(" "), "comment replies comment comment comment comment reply");
 }
 { // Rows of different heights: which one is at a height.
   const tops = topsOf([10, 100, 10]);

@@ -125,6 +125,7 @@ export default class PullRequest extends View {
     this.limit = MAX_CARDS;
     this.folds = new Map();       // thread or comment id -> shown: what the person chose. See shows().
     this.whole = new Set();       // the long threads that show every reply
+    this.closed = new Set();      // the threads whose replies are collapsed
     this.heights = new Map();     // comment id -> { text, width, height }: its measured text (cards.js)
     this.tops = [0];              // where each row of the diff starts, see resize()
     this.sizes = 0;               // the height of every row, or one number when all are the same
@@ -406,7 +407,7 @@ export default class PullRequest extends View {
       this.sel = this.picked = this.confirm = null;
       this.diffText = undefined; // Not null: null is a diff that GitHub refused, and it must replace the last one.
       this.open = new Set();
-      for (const kept of [this.folds, this.whole, this.heights, this.replies]) kept.clear();
+      for (const kept of [this.folds, this.whole, this.closed, this.heights, this.replies]) kept.clear();
       this.replying = null;
       this.filter = "all";
       this.limit = MAX_CARDS;
@@ -448,7 +449,7 @@ export default class PullRequest extends View {
     const words = this.query.split(/\s+/).filter(Boolean);
     const passes = (file) => (!this.only || file.status === this.only) && words.every((word) => file.path.toLowerCase().includes(word));
     this.layout = visibleLayout(this.full, this.diff, passes, (file) => this.open.has(file.path),
-      (thread) => (this.shows(thread) ? cardRows(thread, { all: this.whole.has(thread.id), replying: this.replying === thread.id }) : null));
+      (thread) => (this.shows(thread) ? cardRows(thread, { all: this.whole.has(thread.id), replying: this.replying === thread.id, closed: this.closed.has(thread.id) }) : null));
     // The widest line on screen, in columns: enough room for it.
     this.longest = this.layout.items.reduce((most, row) => (isLine(row) ? Math.max(most, columns(row.text)) : most), 0);
     const sel = this.sel;
@@ -531,10 +532,23 @@ export default class PullRequest extends View {
       this.replyInput.set_value(this.replies.get(thread.id) ?? "");
       this.replying = thread.id;
     }
+    this.closed.delete(thread.id);
     this.fold([thread], true, cx);
     this.replyInput.focus();
     const index = this.layout.at.get("w" + thread.id);
     if (this.view === "files" && index !== undefined) this.reveal(index);
+  }
+
+  // Closes or opens the replies of a thread, with its reply box. The text in the box stays.
+  toggleReplies(thread, cx) {
+    this.touch(cx);
+    this.aim = null;
+    if (!this.closed.delete(thread.id)) {
+      this.closed.add(thread.id);
+      if (this.typing && this.typingIn === this.replyInput && this.replying === thread.id) this.focus.focus();
+    }
+    this.relayout();
+    cx.notify();
   }
 
   // The text stays: Reply on the same thread shows it again.
@@ -598,7 +612,7 @@ export default class PullRequest extends View {
   nextNew(cx) {
     const item = this.unseen[0];
     if (!item) return;
-    if (item.thread) this.whole.add(item.thread); // The new reply can be in the part that a long thread hides.
+    if (item.thread) { this.whole.add(item.thread); this.closed.delete(item.thread); } // The new reply can be in a part that is hidden.
     if (item.thread && this.full.at.has(item.key)) return this.showInCode(this.thread(item.thread), cx);
     this.showEntry(item.key, cx);
   }
@@ -776,6 +790,7 @@ export default class PullRequest extends View {
     if (left !== 0 && !this.shift) { this.touch(cx); return cx.spawn((cx) => this.expand(item, this.nextPart(item), cx)); }
     if (item.kind === "bar" || item.kind === "more") return;
     if (item.kind === "earlier") { this.whole.add(item.thread.id); this.relayout(); return cx.notify(); }
+    if (item.kind === "replies") return this.toggleReplies(item.thread, cx);
     if (item.kind === "reply" && hit) this.replyInput.focus();
     if (isCard(item)) return this.select({ kind: "thread", id: item.thread.id }, cx);
     const beside = hit && hit.x < BADGE && this.full.beside.get(item.n);
